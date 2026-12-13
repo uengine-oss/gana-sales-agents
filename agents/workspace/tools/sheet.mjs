@@ -141,17 +141,86 @@ if (cmd === 'query') {
   const all = Object.values(groups);
   const total = { rows: rows.length, value: fn === 'count' ? rows.length : fn === 'sum' ? Math.round(all.reduce((s, g) => s + g.sum, 0) * 100) / 100 : undefined };
   out({ ok: true, tab, fn, col: col || null, weight: weight || null, groupBy: by || null, total, groups: list });
+} else if (cmd === 'paid-start') {
+  // 유상 유지보수 시작월 제안: 무상 종료가 아직이면 종료 다음 날이 속한 달, 이미 지났거나 없으면 오늘이 속한 달
+  const id = pos[1]; if (!id) die('사용법: paid-start <유지보수ID>');
+  const m = (await api({ action: 'list', tab: '유지보수', where: { '유지보수ID': id } }))[0];
+  if (!m) die('유지보수ID 를 찾을 수 없음: ' + id);
+  const t = kst();
+  if (m['무상종료일'] && m['무상종료일'] > t) {
+    const next = new Date(Date.parse(m['무상종료일'] + 'T00:00:00Z') + 864e5).toISOString().slice(0, 10);
+    out({ ok: true, maintenanceId: id, suggestedStartMonth: next.slice(0, 7), basis: `무상 종료일(${m['무상종료일']}) 다음 날(${next})이 속한 달`, today: t });
+  } else out({ ok: true, maintenanceId: id, suggestedStartMonth: t.slice(0, 7), basis: m['무상종료일'] ? `무상 종료일(${m['무상종료일']})이 이미 지남 → 오늘이 속한 달` : '무상 종료일 없음 → 오늘이 속한 달', today: t });
+} else if (cmd === 'billing-plan') {
+  // 청구규칙 탭에 따라 앞으로 발행할 회차를 청구 탭에 '예정'으로 만든다. --apply 없으면 미리보기만.
+  const apply = !!flag('apply'), agent = flag('as');
+  if (apply && (!agent || agent === true)) die('--apply 는 --as <에이전트 이름> 필요');
+  const today = kst(), cur = today.slice(0, 7);
+  const through = flag('through') ? String(flag('through')) : addMonth(cur, 12);
+  if (!/^\d{4}-\d{2}$/.test(through)) die('--through 는 YYYY-MM');
+  const rules = Object.fromEntries((await api({ action: 'list', tab: '청구규칙', limit: 100 })).map((r) => [r['청구주기'], r]));
+  for (const k of ['월', '분기', '연', '연(신규)']) if (!rules[k]) die('청구규칙 탭에 없는 규칙: ' + k);
+  if (rules['연']['기준'] !== '기존청구월' || rules['연(신규)']['기준'] !== '유상시작월') die('청구규칙 탭의 연 청구 기준 키워드를 이 도구가 해석하지 못함');
+  const ruleMonths = (k) => String(rules[k]['청구월']).split(',').map((x) => Number(x.trim())).filter(Boolean);
+  const per = { '월': 12, '분기': 4, '연': 1 };
+  const custName = Object.fromEntries((await api({ action: 'list', tab: '고객', limit: 2000 })).map((c) => [c['고객ID'], c['고객사명']]));
+  let maints = await api({ action: 'list', tab: '유지보수', limit: 2000 });
+  if (flag('maint')) maints = maints.filter((m) => m['유지보수ID'] === flag('maint'));
+  if (flag('maint') && !maints.length) die('유지보수ID 를 찾을 수 없음: ' + flag('maint'));
+  const bills = await api({ action: 'list', tab: '청구', limit: 2000 });
+  const have = new Set(bills.map((b) => b['청구ID']));
+  const planned = [], skipped = [], gaps = [], stale = [];
+  for (const m of maints.filter((x) => x['상태'] === '유상')) {
+    const name = `${custName[m['고객ID']] || m['고객ID']} ${m['제품']}`;
+    const cycle = m['청구주기'], fee = m['연유지보수료'];
+    if (!per[cycle] || fee === '' || !(fee > 0)) { skipped.push({ id: m['유지보수ID'], name, reason: `유상인데 청구주기(${cycle || '빈칸'}) 또는 연유지보수료(${fee === '' ? '빈칸' : fee})가 없음 → 확인 필요` }); continue; }
+    const mine = bills.filter((b) => b['유지보수ID'] === m['유지보수ID']);
+    const S = m['유상시작월'] || '';
+    const lower = S && S > cur ? S : cur;
+    const amount = Math.round(fee / per[cycle]);
+    let months = [];
+    if (cycle === '연') {
+      const actual = [...new Set(mine.filter((b) => b['상태'] !== '예정').map((b) => Number(b['청구월'].slice(5))))];
+      const sched = [...new Set(mine.map((b) => Number(b['청구월'].slice(5))))];
+      const base = actual.length ? actual : S ? [Number(S.slice(5))] : sched;
+      if (base.length !== 1) { skipped.push({ id: m['유지보수ID'], name, reason: base.length ? `연 청구월이 여러 달(${base.join(',')}) → 확인 필요` : '연 청구인데 지난 청구 이력도 유상시작월도 없음 → 확인 필요' }); continue; }
+      for (let ym = lower; ym <= through; ym = addMonth(ym, 1)) if (Number(ym.slice(5)) === base[0]) months.push(ym);
+    } else {
+      const rm = ruleMonths(cycle);
+      for (let ym = lower; ym <= through; ym = addMonth(ym, 1)) if (rm.includes(Number(ym.slice(5)))) months.push(ym);
+      // 올해 이미 지난 규칙 월 중 중간에 빠진 회차(뒤쪽 회차는 있는데 앞쪽이 없는 경우)
+      const year = cur.slice(0, 4), lastBilled = mine.map((b) => b['청구월']).filter((x) => x.startsWith(year)).sort().pop();
+      for (let ym = `${year}-01`; ym < cur; ym = addMonth(ym, 1)) if (rm.includes(Number(ym.slice(5))) && (!S || ym >= S) && lastBilled && ym < lastBilled && !mine.some((b) => b['청구월'] === ym)) gaps.push({ id: m['유지보수ID'], name, month: ym });
+    }
+    for (const b of mine.filter((x) => x['상태'] === '예정')) if (b['금액'] !== amount || !months.includes(b['청구월'])) stale.push({ billId: b['청구ID'], name, month: b['청구월'], amount: b['금액'], plannedAmount: amount, note: months.includes(b['청구월']) ? '금액이 다름' : '현재 규칙에 없는 월' });
+    for (const ym of months) {
+      const id = `BL-${m['유지보수ID']}-${ym.replace('-', '')}`;
+      if (have.has(id)) continue;
+      planned.push({ '청구ID': id, '유지보수ID': m['유지보수ID'], '고객ID': m['고객ID'], '제품': m['제품'], '청구월': ym, '금액': amount, '상태': '예정', '비고': '청구규칙에 따라 생성', _name: name, _cycle: cycle });
+    }
+  }
+  const byMonth = {}, byMaint = {};
+  planned.forEach((r) => { byMonth[r['청구월']] = (byMonth[r['청구월']] || 0) + 1; const k = r['유지보수ID']; (byMaint[k] ??= { id: k, name: r._name, cycle: r._cycle, amountEach: r['금액'], months: [] }).months.push(r['청구월']); });
+  let created = 0;
+  if (apply && planned.length) {
+    const rows = planned.map(({ _name, _cycle, ...r }) => r);
+    for (let i = 0; i < rows.length; i += 100) { const r = await api({ action: 'append', agent, tab: '청구', rows: rows.slice(i, i + 100), ...who2() }); created += r.ids.length; }
+  }
+  function who2() { return { reason: '청구규칙에 따른 예정 회차 생성' + (flag('maint') ? ` (${flag('maint')})` : ''), ...(typeof flag('by') === 'string' ? { by: flag('by') } : {}) }; }
+  const total = planned.reduce((s, r) => s + r['금액'], 0);
+  out({ ok: true, mode: apply ? 'applied' : 'preview', today, through, plannedRows: planned.length, createdRows: created, plannedAmountTotal: total, byMonth, contractsWithNewRows: Object.keys(byMaint).length, ...(flag('detail') || Object.keys(byMaint).length <= 5 ? { contracts: Object.values(byMaint).map((x) => ({ ...x, months: x.months.length > 4 ? `${x.months[0]} ~ ${x.months[x.months.length - 1]} (${x.months.length}회)` : x.months.join(',') })) } : { contractsNote: '계약별 목록은 --detail 로 본다' }), skipped, gaps, stale });
 } else if (cmd === 'append' || cmd === 'update' || cmd === 'doc-save') {
   const agent = flag('as');
   if (!agent || agent === true) die('--as <에이전트 이름> 필요(영업현황 | 계약수금 | 제안서 | 응대 | 오케스트레이터)');
+  const who = () => ({ ...(typeof flag('by') === 'string' ? { by: flag('by') } : {}), ...(typeof flag('reason') === 'string' ? { reason: flag('reason') } : {}) });
   let data = {};
   if (flag('json')) { try { data = JSON.parse(flag('json')); } catch { die('--json 이 올바른 JSON이 아님'); } }
   if (cmd === 'append') {
     const tab = pos[1]; if (!tab) die('사용법: append <탭> --as 이름 --json \'{...}\'');
-    out({ ok: true, ...(await api({ action: 'append', agent, tab, rows: Array.isArray(data) ? data : [data] })) });
+    out({ ok: true, ...(await api({ action: 'append', agent, tab, rows: Array.isArray(data) ? data : [data], ...who() })) });
   } else if (cmd === 'update') {
     const [tab, id] = [pos[1], pos[2]]; if (!tab || !id) die('사용법: update <탭> <ID> --as 이름 --json \'{열:값}\'');
-    out({ ok: true, row: await api({ action: 'update', agent, tab, id, patch: data }) });
+    out({ ok: true, ...(await api({ action: 'update', agent, tab, id, patch: data, ...who() })) });
   } else {
     let content = '';
     if (flag('content-file')) content = fs.readFileSync(String(flag('content-file')), 'utf8');
@@ -167,8 +236,10 @@ if (cmd === 'query') {
   agg <탭> --fn sum|count|avg|min|max [--col 열] [--weight 열] [--group-by 열] [필터]
   days <시작> <끝>              두 날짜 사이 일수(끝 − 시작). 남은 일수는 today 날짜와 종료일로 이 명령을 쓴다
   calc "<식>"                   산술(숫자와 + - * / ( ) 만)
-  append <탭> --as 이름 --json '{...}'
-  update <탭> <ID> --as 이름 --json '{열:값}'
+  append <탭> --as 이름 [--by 요청자 --reason "요청 원문"] --json '{...}'
+  update <탭> <ID> --as 이름 [--by 요청자 --reason "요청 원문"] --json '{열:값}'   (삭제 · 값 비우기는 불가, 감사로그에 이전→이후가 남음)
+  paid-start <유지보수ID>       유상 시작월 제안(무상 종료 전이면 종료 다음 달, 아니면 오늘 달)
+  billing-plan [--maint ID] [--through YYYY-MM] [--detail] [--apply --as 이름]   청구규칙 탭대로 앞으로의 회차를 '예정'으로 생성(미리보기가 기본)
   doc-save --as 이름 --json '{"title","type","customerId","owner","summary","status"}' --content-stdin|--content-file 경로
 필터: --where 열=값(a|b 는 또는) --not 열=값 --between 열=시작..끝 --gte --lte --contains 열=텍스트 --empty 열 --nonempty 열 --customer 이름`);
   process.exit(cmd ? 1 : 0);

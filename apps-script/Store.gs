@@ -92,54 +92,69 @@ function listRows_(tab, where, limit, order) {
   return rows.slice(0, max);
 }
 
-function appendRows_(tab, rows, actor) {
+function appendRows_(tab, rows, actor, opts) {
   return withLock_(function () {
     const d = tabDef_(tab), sh = sheet_(tab);
     const existing = {};
     if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues().forEach(function (r) { existing[String(r[0])] = true; });
-    const ids = [];
+    const ids = [], summaries = [];
+    const seq = d.prefix ? seqState_(d, existing) : null;
+    let seqNext = seq ? seq.max + 1 : 0;
     const matrix = rows.map(function (r, i) {
       const c = normalize_(tab, r);
       const pk = d.cols[0];
       if (!c[pk]) {
         if (!d.prefix) fail_('NO_ID', tab + ' 탭은 ' + pk + ' 값이 필요함');
-        c[pk] = newId_(d.prefix, i);
+        c[pk] = seq ? d.prefix + String(seqNext++).padStart(3, '0') : newId_(d.prefix, i);
       }
+      if (summaries.length < 3) summaries.push(c[pk] + ' {' + rowSummary_(d, c) + '}');
       if (existing[String(c[pk])]) fail_('DUP_ID', '이미 있는 ID: ' + c[pk]);
       existing[String(c[pk])] = true;
       if (d.stamp && !c[d.stamp]) c[d.stamp] = now_();
       ids.push(c[pk]);
       return d.cols.map(function (k) { return c[k] === undefined ? '' : c[k]; });
     });
-    if (matrix.length) sh.getRange(sh.getLastRow() + 1, 1, matrix.length, d.cols.length).setValues(matrix);
-    audit_(actor, 'append', tab, ids.length > 3 ? ids[0] + ' 외 ' + (ids.length - 1) + '건' : ids.join(','), '');
+    if (matrix.length) {
+      ensureRows_(sh, sh.getLastRow() + matrix.length);
+      sh.getRange(sh.getLastRow() + 1, 1, matrix.length, d.cols.length).setValues(matrix);
+    }
+    const idText = ids.length > 3 ? ids[0] + ' 외 ' + (ids.length - 1) + '건' : ids.join(',');
+    audit_(actor, 'append', tab, idText, auditDetail_(opts, '추가 ' + ids.length + '건: ' + summaries.join(' ; ') + (ids.length > 3 ? ' …' : '')));
     return ids;
   });
 }
 
-function updateRow_(tab, id, patch, actor) {
-  return withLock_(function () { return updateRowRaw_(tab, id, patch, actor); });
+function updateRow_(tab, id, patch, actor, opts) {
+  return withLock_(function () { return updateRowRaw_(tab, id, patch, actor, opts); });
 }
 
-// 잠금 없이 수정(이미 잠금 안에 있을 때 사용)
-function updateRowRaw_(tab, id, patch, actor) {
-  {
-    const d = tabDef_(tab), sh = sheet_(tab), n = sh.getLastRow();
-    if (n < 2) fail_('NOT_FOUND', tab + ': ' + id);
-    const ids = sh.getRange(2, 1, n - 1, 1).getValues();
-    const i = ids.findIndex(function (r) { return String(r[0]) === String(id); });
-    if (i < 0) fail_('NOT_FOUND', tab + ': ' + id);
-    const clean = normalize_(tab, patch);
-    delete clean[d.cols[0]];
-    const rng = sh.getRange(i + 2, 1, 1, d.cols.length);
-    const vals = rng.getValues()[0];
-    Object.keys(clean).forEach(function (k) { vals[d.cols.indexOf(k)] = clean[k]; });
+// 잠금 없이 수정(이미 잠금 안에 있을 때 사용). opts: { by, reason, noClear }
+// 바뀐 열만 '열: 이전 → 이후' 로 감사로그에 남긴다. noClear 이면 값이 있는 칸을 비우는 변경은 거부한다.
+function updateRowRaw_(tab, id, patch, actor, opts) {
+  const d = tabDef_(tab), sh = sheet_(tab), n = sh.getLastRow();
+  if (n < 2) fail_('NOT_FOUND', tab + ': ' + id);
+  const ids = sh.getRange(2, 1, n - 1, 1).getValues();
+  const i = ids.findIndex(function (r) { return String(r[0]) === String(id); });
+  if (i < 0) fail_('NOT_FOUND', tab + ': ' + id);
+  const clean = normalize_(tab, patch);
+  delete clean[d.cols[0]];
+  const rng = sh.getRange(i + 2, 1, 1, d.cols.length);
+  const vals = rng.getValues()[0];
+  const changes = [];
+  Object.keys(clean).forEach(function (k) {
+    const idx = d.cols.indexOf(k), before = fmt_(vals[idx]), after = clean[k];
+    if (String(before) === String(after)) return;
+    if (opts && opts.noClear && String(after) === '' && String(before) !== '') fail_('NO_DELETE', k + ' 값을 비우는 변경은 허용하지 않음(현재: ' + show_(before) + '). 바꿀 값을 주거나 메모 열에 기록하세요');
+    changes.push([k, before, after, idx]);
+  });
+  changes.forEach(function (c) { vals[c[3]] = c[2]; });
+  if (changes.length) {
     rng.setValues([vals]);
-    audit_(actor, 'update', tab, id, Object.keys(clean).join(','));
-    const o = {};
-    d.cols.forEach(function (c, j) { o[c] = fmt_(vals[j]); });
-    return o;
+    audit_(actor, 'update', tab, id, auditDetail_(opts, changes.map(function (c) { return c[0] + ': ' + show_(c[1]) + ' → ' + show_(c[2]); }).join('; ')));
   }
+  const o = {};
+  d.cols.forEach(function (c, j) { o[c] = fmt_(vals[j]); });
+  return { row: o, changed: changes.map(function (c) { return { column: c[0], before: c[1], after: c[2] }; }) };
 }
 
 // 탭 전체 교체(이관용). 헤더는 유지한다.
@@ -156,7 +171,7 @@ function replaceAll_(tab, rows, actor) {
       return d.cols.map(function (k) { return c[k] === undefined ? '' : c[k]; });
     });
     if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, d.cols.length).clearContent();
-    if (matrix.length) sh.getRange(2, 1, matrix.length, d.cols.length).setValues(matrix);
+    if (matrix.length) { ensureRows_(sh, matrix.length + 1); sh.getRange(2, 1, matrix.length, d.cols.length).setValues(matrix); }
     audit_(actor, 'replaceAll', tab, '', matrix.length + '행');
     return matrix.length;
   });
@@ -165,7 +180,41 @@ function replaceAll_(tab, rows, actor) {
 function audit_(actor, action, tab, id, detail) {
   const sh = ss_().getSheetByName('감사로그');
   if (!sh) return;
-  sh.getRange(sh.getLastRow() + 1, 1, 1, 6).setValues([[now_(), actor, action, tab, id, detail]]);
+  const row = sh.getLastRow() + 1;
+  if (row > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), 200);
+  sh.getRange(row, 1, 1, 6).setValues([[now_(), actor, action, tab, id, String(detail || '').slice(0, 3000)]]);
+}
+
+// 요청자 · 사유 · 변경 내용을 한 줄로
+function auditDetail_(opts, body) {
+  const parts = [];
+  if (opts && opts.by) parts.push('요청자: ' + opts.by);
+  if (opts && opts.reason) parts.push('사유: ' + String(opts.reason).slice(0, 300));
+  if (body) parts.push(body);
+  return parts.join(' | ');
+}
+
+function show_(v) {
+  const s = String(v === undefined || v === null ? '' : v);
+  return s === '' ? '(빈칸)' : (s.length > 60 ? s.slice(0, 60) + '…' : s);
+}
+
+function rowSummary_(d, c) {
+  return d.cols.filter(function (k) { return c[k] !== undefined && c[k] !== ''; }).slice(0, 10)
+    .map(function (k) { return k + '=' + show_(c[k]); }).join(', ');
+}
+
+// 새 ID: 기존 ID가 접두어+숫자(최대 4자리) 순번이면 다음 번호로
+function seqState_(d, existingIds) {
+  if (d.stamp) return null;
+  const re = new RegExp('^' + d.prefix + '(\\d{1,4})$');
+  let max = -1;
+  Object.keys(existingIds).forEach(function (id) { const m = re.exec(id); if (m) max = Math.max(max, Number(m[1])); });
+  return max < 0 ? null : { max: max };
+}
+
+function ensureRows_(sh, lastNeeded) {
+  if (lastNeeded > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), lastNeeded - sh.getMaxRows() + 200);
 }
 
 // ── 설정 탭 ──

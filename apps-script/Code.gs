@@ -1,5 +1,5 @@
 // 가나소프트 영업팀 API — 시트에 붙은 웹 앱. 앱과 이 PC의 에이전트는 이 웹 앱만 부른다.
-const API_VERSION = '0.1.0';
+const API_VERSION = '0.2.0';
 const TZ = 'Asia/Seoul';
 
 function doGet() {
@@ -55,6 +55,10 @@ function checkUser_(name) {
   const ok = readTab_('사용자').some(function (u) { return u['이름'] === name; });
   if (!ok) fail_('BAD_USER', '등록되지 않은 사용자: ' + name);
   return name;
+}
+
+function auditOpts_(req, noClear) {
+  return { by: req.by ? checkUser_(String(req.by)) : '', reason: req.reason ? String(req.reason) : '', noClear: noClear };
 }
 
 function checkAgentWrite_(req, tab) {
@@ -123,15 +127,22 @@ const ACTIONS = {
     });
   } },
 
+  // 채팅으로 받은 변경을 에이전트가 반영한다. 요청자(by)와 사유(reason)는 감사로그에 남는다. 삭제 동작은 없다.
   append: { roles: ['agent'], run: function (req) {
     checkAgentWrite_(req, req.tab);
     const rows = req.rows || (req.row ? [req.row] : []);
-    return { ids: appendRows_(req.tab, rows, req.agent) };
+    return { ids: appendRows_(req.tab, rows, req.agent, auditOpts_(req, false)) };
   } },
 
   update: { roles: ['agent'], run: function (req) {
     checkAgentWrite_(req, req.tab);
-    return updateRow_(req.tab, req.id, req.patch, req.agent);
+    return updateRow_(req.tab, req.id, req.patch, req.agent, auditOpts_(req, req.agent !== 'migration' && NO_CLEAR_TABS.indexOf(req.tab) >= 0));
+  } },
+
+  // 기존 시트에 새 탭 · 열을 더한다(이미 있으면 건너뜀)
+  'admin.upgrade': { roles: ['agent'], run: function (req) {
+    if (req.agent !== 'migration') fail_('FORBIDDEN', 'admin.upgrade 는 migration 전용');
+    return upgrade_();
   } },
 
   replaceAll: { roles: ['agent'], run: function (req) {
