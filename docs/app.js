@@ -340,9 +340,9 @@
   var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   var EXAMPLES = ['이음물류 건 지금 어떻게 돼?', '이번 달 계산서 발행 대상 알려 줘', '다음 달 무상 유지보수 끝나는 고객이 누구야?'];
   var STATUS_LABEL = { '접수': '전달됨', '처리중': '처리 중', '완료': '완료', '오류': '처리 오류' };
-  state.seen = {}; state.blobs = {}; state.playing = ''; state.unread = false; state.busy = false;
+  state.seen = {}; state.auto = {}; state.blobs = {}; state.playing = ''; state.unread = false; state.busy = false;
   state.autoplay = LS.get('gana.autoplay') !== '0';
-  function newThread() { state.thread = 'T' + Date.now().toString(36); LS.set('gana.thread', state.thread); state.chat = []; state.pending = []; state.seen = {}; state.chatLoaded = false; stopAudio(); }
+  function newThread() { state.thread = 'T' + Date.now().toString(36); LS.set('gana.thread', state.thread); state.chat = []; state.pending = []; state.seen = {}; state.auto = {}; state.chatLoaded = false; stopAudio(); }
   if (!state.thread) newThread();
   var kstMs = function (s) { return Date.parse(String(s).replace(' ', 'T') + '+09:00'); };
 
@@ -447,6 +447,7 @@
         }
       } else {
         var st = state.playing === r['대화ID'] ? 'play' : state.playing === r['대화ID'] + ':loading' ? 'load' : '';
+        if (!r['음성파일ID'] && r['진행'] === '음성 준비 중') h += '<div class="listenrow"><button class="listen load" disabled>소리 준비 중…</button></div>';
         if (r['음성파일ID']) h += '<div class="listenrow"><button class="listen ' + st + '" data-listen="' + esc(r['대화ID']) + '" data-audio="' + esc(r['음성파일ID']) + '">' +
           (st === 'play' ? '<svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>멈추기' : st === 'load' ? '불러오는 중…' : '<svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4zm12.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4z"/></svg>소리로 듣기') + '</button>' +
           (r['음성요약'] ? '<details class="spoken"><summary>음성 요약 글</summary><div>' + esc(r['음성요약']) + '</div></details>' : '') + '</div>';
@@ -471,7 +472,7 @@
 
   // ── 대화 불러오기 · 새 답 알림 · 답이 올 때까지 확인 ──
   var chatTimer = null, chatPollSince = 0;
-  function hasPending() { return state.pending.length > 0 || state.chat.some(function (r) { return r['역할'] === '사용자' && (r['상태'] === '접수' || r['상태'] === '처리중'); }); }
+  function hasPending() { return state.pending.length > 0 || state.chat.some(function (r) { return (r['역할'] === '사용자' && (r['상태'] === '접수' || r['상태'] === '처리중')) || (r['역할'] === '에이전트' && r['진행'] === '음성 준비 중'); }); }
   function ensureChatPoll() {
     if (chatTimer || !hasPending()) return;
     chatPollSince = Date.now();
@@ -485,13 +486,16 @@
     state.busy = true;
     return api({ action: 'list', key: state.key, tab: '대화', where: { '스레드ID': state.thread }, limit: 200 }).then(function (rows) {
       var first = !state.chatLoaded;
+      var waiting = LS.get('gana.await') === state.thread;
       rows.forEach(function (r) {
-        if (r['역할'] !== '에이전트' || state.seen[r['대화ID']]) return;
-        state.seen[r['대화ID']] = true;
-        if (first || LS.get('gana.await') !== state.thread) return; // 처음 불러온 옛 답은 알리지 않는다
-        LS.del('gana.await');
-        if (state.view !== 'chat') { state.unread = true; var t = $('.tab[data-v="chat"]'); if (t) t.classList.add('dot'); toast('답이 도착했어요 — 대화에서 확인하세요'); }
-        if (r['음성파일ID'] && state.autoplay) setTimeout(function () { playAudio(r['대화ID'], r['음성파일ID'], true); }, 300);
+        if (r['역할'] !== '에이전트') return;
+        var id = r['대화ID'], fresh = !state.seen[id]; state.seen[id] = true;
+        if (first) { state.auto[id] = true; return; } // 처음 불러온 옛 답은 알리거나 자동 재생하지 않는다
+        if (fresh && waiting && state.view !== 'chat') { state.unread = true; var t = $('.tab[data-v="chat"]'); if (t) t.classList.add('dot'); toast('답이 도착했어요 — 대화에서 확인하세요'); }
+        if (r['음성파일ID'] && !state.auto[id] && waiting) {          // 음성이 준비되면(답보다 늦을 수 있다) 자동으로 들려준다
+          state.auto[id] = true; LS.del('gana.await');
+          if (state.autoplay) setTimeout(function () { playAudio(id, r['음성파일ID'], true); }, 300);
+        } else if (!r['음성파일ID'] && !r['진행'] && waiting && !state.auto[id]) { state.auto[id] = true; LS.del('gana.await'); } // 음성 없이 끝난 답
       });
       state.chat = rows; state.chatLoaded = true;
       if (state.view === 'chat') paintMsgs();

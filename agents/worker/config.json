@@ -1,7 +1,7 @@
 {
   "workspace": "/Users/Shared/sales-agents/gana-sales-workspace",
   "concurrency": 2,
-  "poll": { "idleMs": 15000, "activeMs": 3000, "activeWindowMs": 300000, "nightIdleMs": 30000 },
+  "poll": { "idleMs": 6000, "activeMs": 3000, "activeWindowMs": 300000, "nightIdleMs": 30000 },
   "claude": { "bin": "/opt/homebrew/bin/claude", "timeoutMs": 600000 },
   "history": { "turns": 6, "maxChars": 700 },
   "tts": { "provider": "macos-say", "voice": "Yuna", "rate": 185 }

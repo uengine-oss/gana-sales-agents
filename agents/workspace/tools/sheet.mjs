@@ -141,6 +141,73 @@ if (cmd === 'query') {
   const all = Object.values(groups);
   const total = { rows: rows.length, value: fn === 'count' ? rows.length : fn === 'sum' ? Math.round(all.reduce((s, g) => s + g.sum, 0) * 100) / 100 : undefined };
   out({ ok: true, tab, fn, col: col || null, weight: weight || null, groupBy: by || null, total, groups: list });
+} else if (cmd === 'digest') {
+  // 자주 묻는 현황 질문의 답을 코드가 한 번에 계산해 준다(조회 여러 번 + 암산을 대신함). 계산 기준은 앱 '오늘 챙길 일'과 같다.
+  const kind = pos[1], T = kst(), cur = T.slice(0, 7), owner = typeof flag('owner') === 'string' ? flag('owner') : null;
+  const TABS = ['고객', '담당자', '계약', '유지보수', '청구', '영업기회', 'CS이력', '활동이력', '산출물'];
+  if (!['today', 'maintenance', 'billing', 'customer', 'pipeline'].includes(kind)) die('사용법: digest today | maintenance [--month next|this|YYYY-MM] [--owner 이름] | billing [--month this|next|YYYY-MM] | customer <고객사 이름> | pipeline [--owner 이름]');
+  const multi = (await api({ action: 'list.multi', tabs: TABS })).tabs;
+  const cname = Object.fromEntries(multi['고객'].map((c) => [c['고객ID'], c['고객사명']]));
+  const mtOwner = Object.fromEntries(multi['유지보수'].map((m) => [m['유지보수ID'], m['담당영업']]));
+  const dd = (a, b) => Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 864e5);
+  const mine = (o) => !owner || o === owner;
+  const sum = (a, f) => a.reduce((s, x) => s + (Number(f(x)) || 0), 0);
+  const top = (a, n) => ({ total: a.length, shown: Math.min(n, a.length), rows: a.slice(0, n) });
+  const monthOf = (m) => (m === 'next' ? addMonth(cur, 1) : m === 'this' || !m ? cur : m);
+  const mtRow = (m) => ({ 고객사명: cname[m['고객ID']] || '', 제품: m['제품'], 상태: m['상태'], 무상종료일: m['무상종료일'], 남은일수: m['상태'] === '무상' && m['무상종료일'] ? dd(T, m['무상종료일']) : null, ...(m['상태'] !== '무상' && m['무상종료일'] && m['무상종료일'] < T ? { 무상종료후_경과일수: dd(m['무상종료일'], T) } : {}), 담당영업: m['담당영업'], 연유지보수료: m['연유지보수료'], 청구주기: m['청구주기'], 유상시작월: m['유상시작월'], 메모: m['메모'] });
+  const billRow = (b) => ({ 고객사명: cname[b['고객ID']] || '', 제품: b['제품'], 청구월: b['청구월'], 금액: b['금액'], 상태: b['상태'], 담당영업: mtOwner[b['유지보수ID']] || '' });
+  const oppRow = (o) => ({ 고객사명: cname[o['고객ID']] || o['고객명'], 사업명: o['사업명'], 제품: o['제품'], 단계: o['단계'], 확률: o['확률'], 예상금액: o['예상금액'], 다음할일: o['다음할일'], 기한: o['기한'], 기한지남일수: o['기한'] && o['기한'] < T ? dd(o['기한'], T) : 0, 담당영업: o['담당영업'], 메모: o['메모'] });
+  const byStatus = (rows) => Object.fromEntries(['예정', '발행', '수금', '미수'].map((s) => { const r = rows.filter((b) => b['상태'] === s); return [s, { 건수: r.length, 합계: sum(r, (b) => b['금액']) }]; }));
+  const MT = multi['유지보수'].filter((m) => mine(m['담당영업'])), BL = multi['청구'].filter((b) => mine(mtOwner[b['유지보수ID']])), OP = multi['영업기회'].filter((o) => mine(o['담당영업']));
+  const soon = (from, to) => MT.filter((m) => m['상태'] === '무상' && m['무상종료일'] && m['무상종료일'] >= from && m['무상종료일'] <= to).sort((a, b) => (a['무상종료일'] < b['무상종료일'] ? -1 : 1)).map(mtRow);
+  const lapsed = MT.filter((m) => m['상태'] !== '유상' && m['무상종료일'] && m['무상종료일'] < T).sort((a, b) => (a['무상종료일'] < b['무상종료일'] ? -1 : 1)).map(mtRow);
+  const o = { ok: true, kind, today: T, ...(owner ? { owner } : {}) };
+  if (kind === 'today') {
+    const bill = BL.filter((b) => b['청구월'] === cur && b['상태'] === '예정'), late = BL.filter((b) => b['상태'] === '미수');
+    const todo = OP.filter((x) => x['기한'] && x['기한'] < T && x['단계'] !== '실주').sort((a, b) => (a['기한'] < b['기한'] ? -1 : 1));
+    const docs = multi['산출물'].filter((d) => d['상태'] === '초안' || d['상태'] === '승인대기');
+    Object.assign(o, {
+      무상종료임박_90일: { ...top(soon(T, kst(90)), 10) }, 갱신누락_무상종료후_유상아님: { ...top(lapsed, 10) },
+      이번달_발행예정: { 월: cur, 건수: bill.length, 합계: sum(bill, (b) => b['금액']), ...top(bill.sort((a, b) => b['금액'] - a['금액']).map(billRow), 10) },
+      수금지연_미수: { 건수: late.length, 합계: sum(late, (b) => b['금액']), ...top(late.sort((a, b) => (a['청구월'] < b['청구월'] ? -1 : 1)).map(billRow), 10) },
+      기한지난_영업할일: top(todo.map(oppRow), 10), 승인대기_초안: { 건수: docs.length, 제목: docs.slice(0, 8).map((d) => d['제목']) },
+    });
+  } else if (kind === 'maintenance') {
+    const m = flag('month'); let from, to;
+    if (typeof flag('from') === 'string') { from = flag('from'); to = typeof flag('to') === 'string' ? flag('to') : from; } else { const r = monthRange(monthOf(m || 'next')); from = r.start; to = r.end; }
+    const thisRest = to > monthRange(cur).end ? soon(kst(1), monthRange(cur).end) : [];
+    Object.assign(o, { 기간: { from, to }, 무상종료_해당기간: top(soon(from, to), 30), ...(thisRest.length ? { 같은달_남은기간_무상종료: top(thisRest, 10) } : {}), 갱신누락_무상종료후_유상아님: { ...top(lapsed, 15), 상태별: Object.fromEntries(['무상', '협의중', '미계약'].map((s) => [s, lapsed.filter((x) => x['상태'] === s).length])) } });
+  } else if (kind === 'billing') {
+    const ym = monthOf(flag('month')), inMonth = BL.filter((b) => b['청구월'] === ym), late = BL.filter((b) => b['상태'] === '미수'), sent = BL.filter((b) => b['상태'] === '발행');
+    Object.assign(o, {
+      청구월: ym, 그달_상태별: byStatus(inMonth),
+      그달_발행예정: { 건수: inMonth.filter((b) => b['상태'] === '예정').length, 합계: sum(inMonth.filter((b) => b['상태'] === '예정'), (b) => b['금액']), ...top(inMonth.filter((b) => b['상태'] === '예정').sort((a, b) => b['금액'] - a['금액']).map(billRow), 40) },
+      수금지연_미수_전체: { 건수: late.length, 합계: sum(late, (b) => b['금액']), ...top(late.sort((a, b) => (a['청구월'] < b['청구월'] ? -1 : b['금액'] - a['금액'])).map(billRow), 25) },
+      발행_수금대기_전체: { 건수: sent.length, 합계: sum(sent, (b) => b['금액']) },
+    });
+  } else if (kind === 'pipeline') {
+    const stages = ['발굴', '견적', '제안', '협상', '수주 확정', '실주'];
+    const st = Object.fromEntries(stages.map((s) => { const r = OP.filter((x) => x['단계'] === s); return [s, { 건수: r.length, 예상금액합: sum(r, (x) => x['예상금액']), 확률가중합: Math.round(sum(r, (x) => (Number(x['예상금액']) || 0) * (Number(x['확률']) || 0))) }]; }));
+    const open = OP.filter((x) => x['단계'] !== '실주'), overdue = open.filter((x) => x['기한'] && x['기한'] < T);
+    Object.assign(o, { 단계별: st, 실주제외_합계: { 건수: open.length, 예상금액합: sum(open, (x) => x['예상금액']), 확률가중합: Math.round(sum(open, (x) => (Number(x['예상금액']) || 0) * (Number(x['확률']) || 0))) }, 기한지난_할일: { 건수: overdue.length }, 금액큰순_상위: open.sort((a, b) => b['예상금액'] - a['예상금액']).slice(0, 6).map(oppRow), 메모: 'V11 업그레이드 건의 예상금액은 가격 미정 상태의 추정치' });
+  } else {
+    const q = pos.slice(2).join(' ').trim(); if (!q) die('사용법: digest customer <고객사 이름>');
+    const hits = multi['고객'].filter((c) => String(c['고객사명']).includes(q));
+    if (hits.length !== 1) { out({ ok: true, kind, today: T, 후보: hits.map((c) => ({ 고객사명: c['고객사명'], 업종: c['업종'], 지역: c['지역'] })), 안내: hits.length ? '고객이 여러 곳이라 하나로 정해지지 않음' : '일치하는 고객이 없음' }); process.exit(0); }
+    const c = hits[0], id = c['고객ID'], by = (t) => multi[t].filter((r) => r['고객ID'] === id);
+    const contracts = by('계약'), mts = by('유지보수'), bills = by('청구'), cs = by('CS이력').sort((a, b) => (a['시작일'] < b['시작일'] ? 1 : -1));
+    const rank = { 미수: 0, 발행: 1, 예정: 2, 수금: 3 }, active = bills.filter((b) => b['상태'] !== '수금').sort((a, b) => rank[a['상태']] - rank[b['상태']] || (a['청구월'] < b['청구월'] ? -1 : 1));
+    Object.assign(o, {
+      고객: { 고객사명: c['고객사명'], 업종: c['업종'], 지역: c['지역'], 담당영업: c['담당영업'], 사용자수: c['사용자수'], 최초구축일: c['최초구축일'], 상태: c['상태'], 비고: c['비고'] },
+      담당자: by('담당자').map((p) => ({ 이름: p['이름'], 부서직책: p['부서직책'], 연락처: p['연락처'] })),
+      계약: { 건수: contracts.length, 금액합: sum(contracts, (r) => r['계약금액']), 목록: contracts.map((r) => ({ 계약명: r['계약명'], 구분: r['구분'], 제품: r['제품'], 계약금액: r['계약금액'], 계약일: r['계약일'], 검수일: r['검수일'], 담당영업: r['담당영업'] })) },
+      유지보수: { 목록: mts.map(mtRow), 유상_연유지보수료합: sum(mts.filter((m) => m['상태'] === '유상'), (m) => m['연유지보수료']) },
+      청구: { 상태별: byStatus(bills), 미수_발행_예정_앞쪽: active.slice(0, 8).map(billRow), 예정_전체건수: bills.filter((b) => b['상태'] === '예정').length },
+      영업기회: by('영업기회').map(oppRow), CS이력: { 건수: cs.length, 유형별: Object.fromEntries([...new Set(cs.map((r) => r['유형']))].map((t) => [t, cs.filter((r) => r['유형'] === t).length])), 최근: cs.slice(0, 5).map((r) => ({ 시작일: r['시작일'], 유형: r['유형'], 제목: r['제목'], 비용구분: r['비용구분'] })) },
+      활동이력_최근: by('활동이력').slice(-5).map((r) => ({ 일시: r['일시'], 유형: r['유형'], 내용: r['내용'] })),
+    });
+  }
+  out(o);
 } else if (cmd === 'paid-start') {
   // 유상 유지보수 시작월 제안: 무상 종료가 아직이면 종료 다음 날이 속한 달, 이미 지났거나 없으면 오늘이 속한 달
   const id = pos[1]; if (!id) die('사용법: paid-start <유지보수ID>');
@@ -265,6 +332,7 @@ if (cmd === 'query') {
   calc "<식>"                   산술(숫자와 + - * / ( ) 만)
   append <탭> --as 이름 [--by 요청자 --reason "요청 원문"] --json '{...}'
   update <탭> <ID> --as 이름 [--by 요청자 --reason "요청 원문"] --json '{열:값}'   (삭제 · 값 비우기는 불가, 감사로그에 이전→이후가 남음)
+  digest today|maintenance|billing|customer <이름>|pipeline   자주 묻는 현황의 답을 한 번에 계산(조회 여러 번 대신 이걸 먼저 쓴다)
   paid-start <유지보수ID>       유상 시작월 제안(무상 종료 전이면 종료 다음 달, 아니면 오늘 달)
   billing-plan [--maint ID] [--through YYYY-MM] [--detail] [--apply --as 이름]   청구규칙 탭대로 앞으로의 회차를 '예정'으로 생성(미리보기가 기본)
   doc-save --as 이름 --json '{"title","type","customerId","owner","summary","status","reviewMemo"}' --content-stdin|--content-file 경로   (메일 · 확인 목록 등 글 문서)

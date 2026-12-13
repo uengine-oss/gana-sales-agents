@@ -51,23 +51,36 @@ function progressWriter(rowId) {
   };
 }
 
+// 이벤트 한 줄을 시간표 항목으로(속도 분석용)
+function timeline(ev, ms) {
+  if (ev.type === 'system') return { ms, k: 'init' };
+  if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
+    const parts = ev.message.content.map((c) => (c.type === 'tool_use' ? (c.name === 'Bash' ? 'Bash:' + String((c.input && c.input.command) || '').replace(/\s+/g, ' ').slice(0, 70) : c.name + (c.input && c.input.subagent_type ? ':' + c.input.subagent_type : '')) : c.type));
+    return { ms, k: ev.parent_tool_use_id ? 'sub-turn' : 'turn', v: parts.join(' + ') };
+  }
+  if (ev.type === 'user') return { ms, k: ev.parent_tool_use_id ? 'sub-result' : 'result' };
+  if (ev.type === 'result') return { ms, k: 'final' };
+  return null;
+}
+
 // ── claude -p 실행(스트림으로 진행 상황을 읽는다) ──
 function runClaude(prompt, onEvent) {
   return new Promise((resolve) => {
     const env = { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${process.env.PATH || ''}` };
     const p = spawn(cfg.claude.bin, ['-p', prompt, '--output-format', 'stream-json', '--verbose'], { cwd: cfg.workspace, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let buf = '', result = null, stderr = '';
+    const t0 = Date.now(), events = [];
     const killer = setTimeout(() => { log('시간 초과로 중단'); p.kill('SIGTERM'); setTimeout(() => p.kill('SIGKILL'), 5000); }, cfg.claude.timeoutMs);
     p.stdout.on('data', (d) => {
       buf += d; let i;
       while ((i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
         if (!line) continue;
-        try { const ev = JSON.parse(line); if (ev.type === 'result') result = ev; else onEvent(ev); } catch { /* 줄이 깨졌으면 건너뜀 */ }
+        try { const ev = JSON.parse(line); events.push(timeline(ev, Date.now() - t0)); if (ev.type === 'result') result = ev; else onEvent(ev); } catch { /* 줄이 깨졌으면 건너뜀 */ }
       }
     });
     p.stderr.on('data', (d) => { stderr += d; });
-    p.on('close', (code) => { clearTimeout(killer); resolve({ code, result, stderr: stderr.slice(-400) }); });
+    p.on('close', (code) => { clearTimeout(killer); resolve({ code, result, stderr: stderr.slice(-400), events: events.filter(Boolean), ms: Date.now() - t0 }); });
     p.on('error', (e) => { clearTimeout(killer); resolve({ code: -1, result: null, stderr: String(e.message) }); });
   });
 }
@@ -75,7 +88,7 @@ function runClaude(prompt, onEvent) {
 // ── 질문 하나 처리 ──
 async function handle(chat) {
   const id = chat['대화ID'], thread = chat['스레드ID'], user = chat['사용자'], text = chat['내용'];
-  const t0 = Date.now();
+  const t0 = Date.now(), T = { queueWaitMs: Math.max(0, t0 - Date.parse(String(chat['일시']).replace(' ', 'T') + '+09:00')) };
   log(`질문 시작 ${id} (${user}): ${shorten(text, 60)}`);
   const pw = progressWriter(id);
   try {
@@ -97,24 +110,34 @@ async function handle(chat) {
       if (Date.now() - t0 > 240000) break;
       pw.set('다시 시도하는 중');
     }
+    T.claudeMs = run.ms; T.events = run.events;
     if (!answer || !answer.screen) throw new Error('답을 만들지 못함');
 
-    // 음성 요약 → 음성 파일 → 드라이브
-    let audioId = '', spoken = speechClean(answer.voice);
-    try {
-      pw.set('음성 요약을 만드는 중');
-      const out = await synthesize(spoken, cfg.tts, tmpDir, `ans-${id}`);
-      const bytes = fs.readFileSync(out.file);
-      const saved = await api({ action: 'audio.save', agent: 'dispatcher', fileBase64: bytes.toString('base64'), mimeType: out.mime, fileExt: out.ext, name: `ans-${id}` });
-      audioId = saved.id; fs.rmSync(out.file, { force: true });
-      log(`음성 ${Math.round(bytes.length / 1024)}KB 저장 ${audioId}`);
-    } catch (e) { log('음성 만들기 실패(텍스트 답만 보냄):', e.message); }
-
-    await api({ action: 'append', agent: 'dispatcher', tab: '대화', rows: [{ '스레드ID': thread, '사용자': user, '역할': '에이전트', '내용': answer.screen, '상태': '완료', '처리자': '오케스트레이터', '음성요약': spoken, '음성파일ID': audioId }], reason: '앱 채팅 답변' });
+    // 화면 답을 먼저 시트에 적고(사용자는 바로 읽는다), 음성은 만들어지는 대로 같은 답 행에 붙인다
+    const spoken = speechClean(answer.voice);
+    const ta = Date.now();
+    const ap = await api({ action: 'append', agent: 'dispatcher', tab: '대화', rows: [{ '스레드ID': thread, '사용자': user, '역할': '에이전트', '내용': answer.screen, '상태': '완료', '처리자': '오케스트레이터', '음성요약': spoken, '진행': spoken ? '음성 준비 중' : '' }], reason: '앱 채팅 답변' });
+    const answerId = ap.ids[0]; T.appendMs = Date.now() - ta;
     await pw.close();
-    await api({ action: 'update', agent: 'dispatcher', tab: '대화', id, patch: { '상태': '완료', '진행': '' } });
+    const tq = Date.now();
+    await api({ action: 'update', agent: 'dispatcher', tab: '대화', id, patch: { '상태': '완료', '진행': '' } }); T.closeMs = Date.now() - tq; T.totalMs = Date.now() - t0;
     const r = run.result || {};
-    log(`질문 완료 ${id}: ${Math.round((Date.now() - t0) / 1000)}초, $${(r.total_cost_usd || 0).toFixed(2)}, 도구 턴 ${r.num_turns || '?'}${answer.usedFallback ? ', 음성 블록 없어 대체' : ''}`);
+    log(`화면 답 전달 ${id}: ${Math.round(T.totalMs / 1000)}초, $${(r.total_cost_usd || 0).toFixed(2)}, 도구 호출 ${run.events.filter((e) => /Bash|Agent/.test(e.v || '')).length}회${answer.usedFallback ? ', 음성 블록 없어 대체' : ''}`);
+    let audioId = '';
+    if (spoken) {
+      try {
+        const tt = Date.now();
+        const out = await synthesize(spoken, cfg.tts, tmpDir, `ans-${id}`); T.ttsMs = Date.now() - tt;
+        const bytes = fs.readFileSync(out.file);
+        const tu = Date.now();
+        const saved = await api({ action: 'audio.save', agent: 'dispatcher', fileBase64: bytes.toString('base64'), mimeType: out.mime, fileExt: out.ext, name: `ans-${id}` });
+        T.uploadMs = Date.now() - tu; audioId = saved.id; fs.rmSync(out.file, { force: true });
+      } catch (e) { log('음성 만들기 실패(텍스트 답만 남김):', e.message); }
+      await api({ action: 'update', agent: 'dispatcher', tab: '대화', id: answerId, patch: { '음성파일ID': audioId, '진행': '' } }).catch((e) => log('음성 연결 실패:', e.message));
+      T.audioReadyMs = Date.now() - t0;
+    }
+    log(`질문 완료 ${id}: 화면 ${Math.round(T.totalMs / 1000)}초 · 음성 ${Math.round((T.audioReadyMs || T.totalMs) / 1000)}초${audioId ? ' (' + audioId.slice(0, 6) + '…)' : ''}`);
+    try { fs.appendFileSync(path.join(here, 'logs', 'timing.jsonl'), JSON.stringify({ id, q: text, ...T }) + '\n'); } catch { /* 무시 */ }
   } catch (e) {
     log(`질문 실패 ${id}:`, e.message);
     await pw.close();
