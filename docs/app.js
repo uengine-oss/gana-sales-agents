@@ -447,10 +447,10 @@
         }
       } else {
         var st = state.playing === r['대화ID'] ? 'play' : state.playing === r['대화ID'] + ':loading' ? 'load' : '';
-        h += '<div class="bubble bot md">' + md(r['내용']) + '</div>';
         if (r['음성파일ID']) h += '<div class="listenrow"><button class="listen ' + st + '" data-listen="' + esc(r['대화ID']) + '" data-audio="' + esc(r['음성파일ID']) + '">' +
           (st === 'play' ? '<svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>멈추기' : st === 'load' ? '불러오는 중…' : '<svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4zm12.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4z"/></svg>소리로 듣기') + '</button>' +
           (r['음성요약'] ? '<details class="spoken"><summary>음성 요약 글</summary><div>' + esc(r['음성요약']) + '</div></details>' : '') + '</div>';
+        h += '<div class="bubble bot md">' + md(r['내용']) + '</div>';
         h += '<div class="meta botm">' + time + '</div>';
       }
     });
@@ -463,7 +463,9 @@
     if (key !== state.paintKey) { // 새 말풍선이 생겼을 때만 위치를 옮긴다. 새 답은 시작 부분이 보이게
       state.paintKey = key;
       var bots = box.querySelectorAll('.bubble.bot.md');
-      box.scrollTop = last && last['역할'] === '에이전트' && bots.length ? Math.max(bots[bots.length - 1].offsetTop - 10, 0) : box.scrollHeight;
+      var tgt = bots.length ? bots[bots.length - 1] : null, prev = tgt && tgt.previousElementSibling;
+      if (prev && prev.classList.contains('listenrow')) tgt = prev; // 소리로 듣기 버튼이 있으면 그 줄부터 보이게
+      box.scrollTop = last && last['역할'] === '에이전트' && tgt ? Math.max(tgt.offsetTop - 10, 0) : box.scrollHeight;
     } else box.scrollTop = prevTop;
   }
 
