@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": ["Bash(node tools/sheet.mjs *)"],
+    "deny": [
+      "Read(./.sheet-config.json)",
+      "Edit(./.sheet-config.json)",
+      "Write(./.sheet-config.json)",
+      "Bash(*sheet-config*)",
+      "Bash(cat *)",
+      "Bash(curl *)",
+      "Bash(wget *)"
+    ]
+  }
+}
