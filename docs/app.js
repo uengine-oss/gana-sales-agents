@@ -93,7 +93,7 @@
       '<main id="main"></main>' +
       '<div class="tabbar"><nav aria-label="메뉴">' +
       [['today', '오늘', ICON.today], ['customers', '고객', ICON.cust], ['chat', '대화', ICON.chat]].map(function (t) {
-        return '<button class="tab" data-act="tab" data-v="' + t[0] + '"' + (tab === t[0] ? ' aria-current="page"' : '') + '>' + t[2] + '<span>' + t[1] + '</span></button>';
+        return '<button class="tab' + (t[0] === 'chat' && state.unread ? ' dot' : '') + '" data-act="tab" data-v="' + t[0] + '"' + (tab === t[0] ? ' aria-current="page"' : '') + '>' + t[2] + '<span>' + t[1] + '</span></button>';
       }).join('') + '</nav></div>';
     $('#btn-refresh').onclick = function () { loadAll(false); if (state.view === 'chat') refreshChat(); };
     $('#btn-settings').onclick = function () { go('settings'); };
@@ -323,12 +323,14 @@
   function settingsHtml() {
     return '<div class="settings"><div class="card"><h3>내 이름</h3><div class="names" id="names">' +
       ((state.users.length ? state.users : ['박지호', '정민준', '이서연', '최하은', '김도윤']).map(function (u) { return '<button data-name="' + esc(u) + '" aria-pressed="' + (u === state.name) + '">' + esc(u) + '</button>'; }).join('')) + '</div></div>' +
+      '<div class="card"><h3>답 소리</h3><button class="pill" id="s-auto" aria-pressed="' + state.autoplay + '">답이 오면 자동으로 들려주기</button><p class="small muted" style="margin:10px 0 0">끄면 "소리로 듣기" 버튼을 눌러야 나와요.</p></div>' +
       '<div class="card"><h3>데이터</h3><div class="small muted">마지막 갱신: ' + (state.fetchedAt ? new Date(state.fetchedAt).toLocaleString('ko-KR') : '없음') + '</div><div style="height:10px"></div><button class="btn ghost" id="s-refresh" style="width:100%">지금 새로 불러오기</button></div>' +
       '<div class="card"><h3>접근 키</h3><button class="btn ghost" id="s-out" style="width:100%">키 · 이름 지우고 처음부터</button><p class="small muted" style="margin:10px 0 0">키가 바뀌면 이 휴대폰에서 다시 입력해야 해요.</p></div>' +
       '<p class="small muted" style="text-align:center">가나소프트 영업 앱 v' + esc(CFG.version) + '</p></div>';
   }
   function bindSettings() {
     document.querySelectorAll('#names [data-name]').forEach(function (b) { b.onclick = function () { state.name = b.dataset.name; LS.set('gana.name', state.name); renderMain(); toast('이름을 ' + state.name + '(으)로 바꿨어요'); }; });
+    $('#s-auto').onclick = function (e) { state.autoplay = !state.autoplay; LS.set('gana.autoplay', state.autoplay ? '1' : '0'); e.currentTarget.setAttribute('aria-pressed', state.autoplay); };
     $('#s-refresh').onclick = function () { loadAll(false); };
     $('#s-out').onclick = function () { if (confirm('이 휴대폰에 저장된 키와 이름을 지울까요?')) logout(''); };
     if (!state.users.length && state.key) api({ action: 'list.multi', key: state.key, tabs: ['사용자'] }).then(function (d) { state.users = d.tabs['사용자'].map(function (u) { return u['이름']; }); if (state.view === 'settings') renderMain(); }).catch(function () { /* 기본 목록 사용 */ });
@@ -337,11 +339,76 @@
   // ── 대화(무전기) ──
   var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   var EXAMPLES = ['이음물류 건 지금 어떻게 돼?', '이번 달 계산서 발행 대상 알려 줘', '다음 달 무상 유지보수 끝나는 고객이 누구야?'];
-  function newThread() { state.thread = 'T' + Date.now().toString(36); LS.set('gana.thread', state.thread); state.chat = []; state.pending = []; }
-  if (!state.thread) newThread();
   var STATUS_LABEL = { '접수': '전달됨', '처리중': '처리 중', '완료': '완료', '오류': '처리 오류' };
+  state.seen = {}; state.blobs = {}; state.playing = ''; state.unread = false; state.busy = false;
+  state.autoplay = LS.get('gana.autoplay') !== '0';
+  function newThread() { state.thread = 'T' + Date.now().toString(36); LS.set('gana.thread', state.thread); state.chat = []; state.pending = []; state.seen = {}; state.chatLoaded = false; stopAudio(); }
+  if (!state.thread) newThread();
+  var kstMs = function (s) { return Date.parse(String(s).replace(' ', 'T') + '+09:00'); };
 
+  // 작은 마크다운 → 안전한 HTML (먼저 이스케이프한 뒤 표시 규칙만 적용)
+  function md(src) {
+    var lines = String(src || '').replace(/\r/g, '').split('\n'), out = [], i = 0;
+    var inl = function (s) { return esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>'); };
+    var cells = function (l) { return l.trim().replace(/^\||\|$/g, '').split('|').map(function (c) { return c.trim(); }); };
+    while (i < lines.length) {
+      var l = lines[i];
+      if (/^\s*\|/.test(l) && i + 1 < lines.length && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1])) {
+        var head = cells(l), body = []; i += 2;
+        while (i < lines.length && /^\s*\|/.test(lines[i])) { body.push(cells(lines[i])); i++; }
+        out.push('<div class="tbl"><table><thead><tr>' + head.map(function (c) { return '<th>' + inl(c) + '</th>'; }).join('') + '</tr></thead><tbody>' + body.map(function (r) { return '<tr>' + r.map(function (c) { return '<td>' + inl(c) + '</td>'; }).join('') + '</tr>'; }).join('') + '</tbody></table></div>');
+      } else if (/^\s*[-*]\s+/.test(l)) {
+        var li = []; while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) { li.push('<li>' + inl(lines[i].replace(/^\s*[-*]\s+/, '')) + '</li>'); i++; }
+        out.push('<ul>' + li.join('') + '</ul>');
+      } else if (/^\s*\d+\.\s+/.test(l)) {
+        var ol = []; while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) { ol.push('<li>' + inl(lines[i].replace(/^\s*\d+\.\s+/, '')) + '</li>'); i++; }
+        out.push('<ol>' + ol.join('') + '</ol>');
+      } else if (/^#{1,6}\s+/.test(l)) { out.push('<p><b>' + inl(l.replace(/^#+\s+/, '')) + '</b></p>'); i++; }
+      else if (!l.trim()) { i++; }
+      else {
+        var par = []; while (i < lines.length && lines[i].trim() && !/^\s*(\||[-*]\s|\d+\.\s|#{1,6}\s)/.test(lines[i])) { par.push(inl(lines[i])); i++; }
+        if (!par.length) { par.push(inl(lines[i])); i++; }
+        out.push('<p>' + par.join('<br>') + '</p>');
+      }
+    }
+    return out.join('');
+  }
+
+  // ── 소리(자동 재생) ──
+  var player = new Audio(); player.preload = 'auto';
+  var audioUnlocked = false;
+  window.__ganaPlayer = player; // 시험용: 재생 상태 확인
+  var SILENT = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+  // 휴대폰 브라우저는 사용자가 화면을 한 번 만진 뒤에야 소리를 허용한다. 첫 터치 때 조용한 소리로 미리 열어 둔다.
+  function unlockAudio() {
+    if (audioUnlocked) return;
+    try { player.src = SILENT; var p = player.play(); if (p && p.then) p.then(function () { audioUnlocked = true; player.pause(); }).catch(function () { /* 다음 터치에 다시 */ }); else audioUnlocked = true; } catch (e) { /* 무시 */ }
+  }
+  ['pointerdown', 'touchstart', 'keydown'].forEach(function (t) { document.addEventListener(t, unlockAudio, true); });
+  function stopAudio() { try { player.pause(); } catch (e) { /* 무시 */ } if (state.playing) { state.playing = ''; if (state.view === 'chat') paintMsgs(); } }
+  function getAudioUrl(id) {
+    if (state.blobs[id]) return Promise.resolve(state.blobs[id]);
+    return api({ action: 'audio.get', key: state.key, id: id }).then(function (d) {
+      var bin = atob(d.base64), bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return (state.blobs[id] = URL.createObjectURL(new Blob([bytes], { type: d.mime || 'audio/mp4' })));
+    });
+  }
+  function playAudio(rowId, fileId, auto) {
+    if (state.playing === rowId) { stopAudio(); return; }
+    stopAudio(); state.playing = rowId + ':loading'; paintMsgs();
+    getAudioUrl(fileId).then(function (url) {
+      player.src = url; player.onended = function () { state.playing = ''; paintMsgs(); };
+      return player.play();
+    }).then(function () { state.playing = rowId; paintMsgs(); }).catch(function (e) {
+      state.playing = ''; paintMsgs();
+      toast(auto && e && e.name === 'NotAllowedError' ? '소리가 막혀 있어요. "소리로 듣기"를 눌러 주세요' : '음성을 불러오지 못했어요');
+    });
+  }
+
+  // ── 화면 ──
   function renderChat(m) {
+    state.unread = false;
     m.innerHTML =
       '<div class="chatwrap"><div class="chathead"><span class="grow">' + esc(state.name) + '님의 대화</span><button class="pill" id="c-new">새 대화</button></div>' +
       '<div class="msgs" id="msgs"></div>' +
@@ -349,6 +416,7 @@
       '<div class="live" id="live" aria-live="polite"></div>' +
       '<div class="pttwrap"><button class="ptt" id="ptt" aria-label="누르고 있는 동안 말하기">' + ICON.mic + '</button><span class="ring"></span><span class="ring r2"></span></div>' +
       '<div class="pttlabel" id="pttlabel">' + (SR ? '누르고 있는 동안 말하세요' : '이 브라우저는 음성 입력을 지원하지 않아요') + '</div></div></div>';
+    var dot = $('.tab[data-v="chat"]'); if (dot) dot.classList.remove('dot');
     paintMsgs();
     $('#c-new').onclick = function () { newThread(); paintMsgs(); toast('새 대화를 시작했어요'); };
     var ta = $('#c-text'), send = $('#c-send');
@@ -356,30 +424,78 @@
     send.onclick = function () { var t = ta.value.trim(); if (!t) return; ta.value = ''; ta.style.height = '44px'; sendMessage(t); };
     ta.onkeydown = function (e) { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send.click(); } };
     $('#msgs').onclick = function (e) {
-      var r = e.target.closest('[data-retry]'); if (r) retrySend(r.dataset.retry);
-      var h = e.target.closest('[data-ex]'); if (h) { ta.value = h.dataset.ex; ta.focus(); }
+      var r = e.target.closest('[data-retry]'); if (r) { retrySend(r.dataset.retry); return; }
+      var h = e.target.closest('[data-ex]'); if (h) { ta.value = h.dataset.ex; ta.focus(); return; }
+      var l = e.target.closest('[data-listen]'); if (l) playAudio(l.dataset.listen, l.dataset.audio, false);
     };
     bindPtt();
-    if (!state.chatLoaded) refreshChat();
+    if (!state.chatLoaded) refreshChat(); else ensureChatPoll();
   }
   function paintMsgs() {
     var box = $('#msgs'); if (!box) return;
     var rows = state.chat.slice().sort(function (a, b) { return String(a['일시']) < String(b['일시']) ? -1 : 1; });
-    var h = '';
+    var h = '', last = rows.length ? rows[rows.length - 1] : null;
     rows.forEach(function (r) {
-      var me = r['역할'] === '사용자';
-      h += '<div class="bubble ' + (me ? 'me' : 'bot') + '">' + esc(r['내용']) + '</div><div class="meta ' + (me ? '' : 'botm') + '">' + esc(String(r['일시']).slice(11, 16)) + (me ? ' · ' + esc(STATUS_LABEL[r['상태']] || r['상태']) : '') + '</div>';
+      var me = r['역할'] === '사용자', time = esc(String(r['일시']).slice(11, 16));
+      if (me) {
+        h += '<div class="bubble me">' + esc(r['내용']) + '</div><div class="meta">' + time + ' · ' + esc(STATUS_LABEL[r['상태']] || r['상태']) + '</div>';
+        if (r['상태'] === '오류') h += '<div class="bubble bot err">' + esc(r['진행'] || '답을 만들지 못했어요. 다시 질문해 주세요') + '</div>';
+        else if ((r['상태'] === '접수' || r['상태'] === '처리중') && r === last) {
+          var wait = Date.now() - kstMs(r['일시']);
+          var txt = r['진행'] || (r['상태'] === '접수' ? (wait > 90000 ? '아직 차례를 기다리고 있어요. 답이 늦어지면 PC가 꺼져 있는지 확인해 주세요' : '질문을 받았어요. 곧 시작해요') : '답을 준비하는 중');
+          h += '<div class="bubble bot working" aria-live="polite"><span class="dots"><i></i><i></i><i></i></span><span>' + esc(txt) + '</span></div>';
+        }
+      } else {
+        var st = state.playing === r['대화ID'] ? 'play' : state.playing === r['대화ID'] + ':loading' ? 'load' : '';
+        h += '<div class="bubble bot md">' + md(r['내용']) + '</div>';
+        if (r['음성파일ID']) h += '<div class="listenrow"><button class="listen ' + st + '" data-listen="' + esc(r['대화ID']) + '" data-audio="' + esc(r['음성파일ID']) + '">' +
+          (st === 'play' ? '<svg viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>멈추기' : st === 'load' ? '불러오는 중…' : '<svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4zm12.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4z"/></svg>소리로 듣기') + '</button>' +
+          (r['음성요약'] ? '<details class="spoken"><summary>음성 요약 글</summary><div>' + esc(r['음성요약']) + '</div></details>' : '') + '</div>';
+        h += '<div class="meta botm">' + time + '</div>';
+      }
     });
     state.pending.forEach(function (p) {
       h += '<div class="bubble me">' + esc(p.text) + '</div><div class="meta">' + (p.failed ? '보내지 못했어요 <button class="retry" data-retry="' + p.id + '">다시 보내기</button>' : '보내는 중…') + '</div>';
     });
     if (!h) h = '<div class="muted" style="text-align:center;margin-top:18px">버튼을 누른 채 말하거나 글로 물어보세요</div><div class="hints">' + EXAMPLES.map(function (x) { return '<button data-ex="' + esc(x) + '">' + esc(x) + '</button>'; }).join('') + '</div>';
-    box.innerHTML = h; box.scrollTop = box.scrollHeight;
+    var key = rows.length + ':' + state.pending.length + ':' + (last ? last['상태'] : ''), prevTop = box.scrollTop;
+    box.innerHTML = h;
+    if (key !== state.paintKey) { // 새 말풍선이 생겼을 때만 위치를 옮긴다. 새 답은 시작 부분이 보이게
+      state.paintKey = key;
+      var bots = box.querySelectorAll('.bubble.bot.md');
+      box.scrollTop = last && last['역할'] === '에이전트' && bots.length ? Math.max(bots[bots.length - 1].offsetTop - 10, 0) : box.scrollHeight;
+    } else box.scrollTop = prevTop;
+  }
+
+  // ── 대화 불러오기 · 새 답 알림 · 답이 올 때까지 확인 ──
+  var chatTimer = null, chatPollSince = 0;
+  function hasPending() { return state.pending.length > 0 || state.chat.some(function (r) { return r['역할'] === '사용자' && (r['상태'] === '접수' || r['상태'] === '처리중'); }); }
+  function ensureChatPoll() {
+    if (chatTimer || !hasPending()) return;
+    chatPollSince = Date.now();
+    chatTimer = setInterval(function () {
+      if (!hasPending() || Date.now() - chatPollSince > 20 * 60000) { clearInterval(chatTimer); chatTimer = null; return; }
+      refreshChat();
+    }, 2500);
   }
   function refreshChat() {
+    if (state.busy) return Promise.resolve();
+    state.busy = true;
     return api({ action: 'list', key: state.key, tab: '대화', where: { '스레드ID': state.thread }, limit: 200 }).then(function (rows) {
-      state.chat = rows; state.chatLoaded = true; if (state.view === 'chat') paintMsgs();
-    }).catch(function (e) { if (e.code === 'BAD_KEY') logout('접근 키가 바뀌었어요. 새 키를 입력해 주세요.'); else if (state.view === 'chat') toast(e.message); });
+      var first = !state.chatLoaded;
+      rows.forEach(function (r) {
+        if (r['역할'] !== '에이전트' || state.seen[r['대화ID']]) return;
+        state.seen[r['대화ID']] = true;
+        if (first || LS.get('gana.await') !== state.thread) return; // 처음 불러온 옛 답은 알리지 않는다
+        LS.del('gana.await');
+        if (state.view !== 'chat') { state.unread = true; var t = $('.tab[data-v="chat"]'); if (t) t.classList.add('dot'); toast('답이 도착했어요 — 대화에서 확인하세요'); }
+        if (r['음성파일ID'] && state.autoplay) setTimeout(function () { playAudio(r['대화ID'], r['음성파일ID'], true); }, 300);
+      });
+      state.chat = rows; state.chatLoaded = true;
+      if (state.view === 'chat') paintMsgs();
+      ensureChatPoll();
+    }).catch(function (e) { if (e.code === 'BAD_KEY') logout('접근 키가 바뀌었어요. 새 키를 입력해 주세요.'); else if (state.view === 'chat') toast(e.message); })
+      .then(function () { state.busy = false; });
   }
   function sendMessage(text) {
     var p = { id: 'p' + Date.now() + Math.random().toString(36).slice(2, 6), text: text, failed: false };
@@ -389,8 +505,9 @@
     p.failed = false;
     return api({ action: 'chat.send', key: state.key, user: state.name, thread: state.thread, text: p.text }).then(function () {
       state.pending = state.pending.filter(function (x) { return x !== p; });
-      return refreshChat();
-    }).then(function () { if (state.view === 'chat') { paintMsgs(); toast('질문을 보냈어요'); } }).catch(function (e) {
+      LS.set('gana.await', state.thread);
+      state.busy = false; return refreshChat();
+    }).then(function () { if (state.view === 'chat') { toast('질문을 보냈어요'); } }).catch(function (e) {
       p.failed = true; paintMsgs(); toast(e.message);
     });
   }
@@ -418,6 +535,7 @@
   }
   function pttDown(e) {
     if (ptt) return;
+    stopAudio();
     e.preventDefault();
     try { e.currentTarget.setPointerCapture(e.pointerId); } catch (x) { /* 무시 */ }
     var rec = new SR();
@@ -463,7 +581,7 @@
 
   // ── 시작 ──
   render();
-  if (state.key && state.name) loadAll(!!state.data);
+  if (state.key && state.name) { loadAll(!!state.data); if (LS.get('gana.await') === state.thread) refreshChat(); }
   // 앱이 다시 보일 때 5분이 지났으면 조용히 갱신
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'visible' && state.key && state.name && Date.now() - state.fetchedAt > 5 * 60000) loadAll(true);

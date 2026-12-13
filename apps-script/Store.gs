@@ -150,7 +150,8 @@ function updateRowRaw_(tab, id, patch, actor, opts) {
   changes.forEach(function (c) { vals[c[3]] = c[2]; });
   if (changes.length) {
     rng.setValues([vals]);
-    audit_(actor, 'update', tab, id, auditDetail_(opts, changes.map(function (c) { return c[0] + ': ' + show_(c[1]) + ' → ' + show_(c[2]); }).join('; ')));
+    const quiet = tab === '대화' && changes.every(function (c) { return c[0] === '진행'; });
+    if (!quiet) audit_(actor, 'update', tab, id, auditDetail_(opts, changes.map(function (c) { return c[0] + ': ' + show_(c[1]) + ' → ' + show_(c[2]); }).join('; ')));
   }
   const o = {};
   d.cols.forEach(function (c, j) { o[c] = fmt_(vals[j]); });

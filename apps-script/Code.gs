@@ -1,5 +1,5 @@
 // 가나소프트 영업팀 API — 시트에 붙은 웹 앱. 앱과 이 PC의 에이전트는 이 웹 앱만 부른다.
-const API_VERSION = '0.4.0';
+const API_VERSION = '0.5.0';
 const TZ = 'Asia/Seoul';
 
 function doGet() {
@@ -57,6 +57,16 @@ function checkUser_(name) {
   return name;
 }
 
+function audioFolder_() {
+  let id = getSetting_('음성폴더ID');
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) { /* 아래에서 다시 만든다 */ } }
+  const parentId = getSetting_('드라이브폴더ID');
+  if (!parentId) fail_('NOT_INITIALIZED', '드라이브 폴더가 설정되지 않음');
+  const f = DriveApp.getFolderById(parentId).createFolder('음성 답변');
+  setSetting_('음성폴더ID', f.getId(), '음성 답변 파일 폴더(자동 생성)');
+  return f;
+}
+
 function auditOpts_(req, noClear) {
   return { by: req.by ? checkUser_(String(req.by)) : '', reason: req.reason ? String(req.reason) : '', noClear: noClear };
 }
@@ -87,6 +97,33 @@ const ACTIONS = {
     const out = {};
     tabs.forEach(function (t) { checkRead_(t, role); out[t] = listRows_(t, null, 2000); });
     return { serverTime: now_(), tabs: out };
+  } },
+
+  // 음성 답변 파일 저장(PC 워커). 드라이브 폴더 안 '음성 답변' 하위 폴더에 비공개로 둔다.
+  'audio.save': { roles: ['agent'], run: function (req) {
+    checkAgentWrite_(req, '대화');
+    const b64 = String(req.fileBase64 || '');
+    if (!b64) fail_('BAD_VALUE', 'fileBase64 필요');
+    if (b64.length > 8 * 1024 * 1024) fail_('TOO_BIG', '음성 파일이 너무 큼(약 6MB 초과)');
+    const ext = String(req.fileExt || 'm4a').replace(/[^a-z0-9]/gi, '');
+    const name = String(req.name || ('voice-' + now_().replace(/[^0-9]/g, ''))).replace(/[\\/:*?"<>|]/g, '_');
+    const blob = Utilities.newBlob(Utilities.base64Decode(b64), req.mimeType || 'audio/mp4', name + '.' + ext);
+    const file = audioFolder_().createFile(blob);
+    return { id: file.getId(), url: file.getUrl(), bytes: file.getSize() };
+  } },
+
+  // 앱이 음성 답변을 받아 간다(팀 키). 음성 폴더 안의 파일만 줄 수 있다.
+  'audio.get': { roles: ['team', 'agent'], run: function (req) {
+    const id = String(req.id || '');
+    if (!/^[A-Za-z0-9_-]{10,80}$/.test(id)) fail_('BAD_VALUE', '파일 ID 형식 오류');
+    let file;
+    try { file = DriveApp.getFileById(id); } catch (e) { fail_('NOT_FOUND', '음성 파일을 찾을 수 없음'); }
+    const folderId = audioFolder_().getId(), parents = file.getParents();
+    let ok = false;
+    while (parents.hasNext()) { if (parents.next().getId() === folderId) ok = true; }
+    if (!ok) fail_('FORBIDDEN', '음성 폴더 밖의 파일은 줄 수 없음');
+    const blob = file.getBlob();
+    return { mime: blob.getContentType(), base64: Utilities.base64Encode(blob.getBytes()) };
   } },
 
   // ── 앱(팀 키) ──
