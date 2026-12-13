@@ -45,7 +45,7 @@ const newCust = [];
   const owners = [...new Set(oppRaw.filter((o) => o['고객(예정 포함)'] === n.name).map((o) => o['담당']))];
   if (owners.length !== 1) issue('연결', '영업기회', '', '담당', `${n.name}: ${owners.join(', ')}`, '', '신규 고객의 영업기회 담당자가 한 명이 아님');
   custId[n.name] = id;
-  newCust.push({ '고객ID': id, '고객사명': n.name, '업종': n.industry, '지역': n.region, '담당영업': owners[0] || '', '최초구축일': '', '사용자수': '', '비고': '영업기회에서 등록한 예정 고객', '상태': '예정' });
+  newCust.push({ '고객ID': id, '고객사명': n.name, '업종': n.industry, '지역': n.region, '담당영업': owners.length === 1 ? owners[0] : '', '최초구축일': '', '사용자수': '', '비고': '영업기회에서 등록한 예정 고객', '상태': '예정' });
 });
 const idOf = (name) => custId[name] || '';
 
