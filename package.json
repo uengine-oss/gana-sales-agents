@@ -1,0 +1,12 @@
+{
+  "name": "gana-sales-agents",
+  "private": true,
+  "type": "module",
+  "description": "가나소프트 영업팀 멀티에이전트 환경",
+  "scripts": {
+    "clasp": "clasp"
+  },
+  "devDependencies": {
+    "@google/clasp": "3.4.1"
+  }
+}

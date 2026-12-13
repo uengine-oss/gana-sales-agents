@@ -1,0 +1,9 @@
+# 고객 데이터와 비밀값은 절대 저장소에 올리지 않는다
+자료/
+data/
+.env
+.env.*
+local.config.json
+.clasprc.json
+node_modules/
+.DS_Store
