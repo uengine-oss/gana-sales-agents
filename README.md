@@ -8,6 +8,10 @@
 
 이 저장소는 공개입니다. 고객 데이터와 접근 키는 올리지 않습니다.
 
+## 운영 안내
+- 영업 대표 · 관리자용 안내: [`운영안내.md`](운영안내.md) (앱에는 `guide.html` 로 게시, 설정 → 사용 안내). 수정 후 `pandoc 운영안내.md -s -o docs/guide.html --toc --toc-depth=2 --css guide.css --metadata title="가나소프트 영업 앱 운영 안내" -V lang=ko` 로 다시 만든다.
+- 운영 명령: `node agents/admin.mjs` (status · logs · costs · restart-worker · add-user · rotate-key · selftest)
+
 ## 영업팀 앱 (GitHub Pages)
 - 주소: https://uengine-oss.github.io/gana-sales-agents/ (`docs/` 폴더가 그대로 게시됨, 빌드 없음)
 - 처음 열 때 팀 키와 이름을 한 번 입력하면 그 휴대폰에 기억된다. 키는 저장소에 없고, 시트 `설정` 탭에서 바꾼다(바꾸면 이전 키는 즉시 막힌다).

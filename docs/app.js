@@ -326,6 +326,7 @@
       '<div class="card"><h3>답 소리</h3><button class="pill" id="s-auto" aria-pressed="' + state.autoplay + '">답이 오면 자동으로 들려주기</button><p class="small muted" style="margin:10px 0 0">끄면 "소리로 듣기" 버튼을 눌러야 나와요.</p></div>' +
       '<div class="card"><h3>데이터</h3><div class="small muted">마지막 갱신: ' + (state.fetchedAt ? new Date(state.fetchedAt).toLocaleString('ko-KR') : '없음') + '</div><div style="height:10px"></div><button class="btn ghost" id="s-refresh" style="width:100%">지금 새로 불러오기</button></div>' +
       '<div class="card"><h3>접근 키</h3><button class="btn ghost" id="s-out" style="width:100%">키 · 이름 지우고 처음부터</button><p class="small muted" style="margin:10px 0 0">키가 바뀌면 이 휴대폰에서 다시 입력해야 해요.</p></div>' +
+      '<div class="card"><h3>도움말</h3><a class="btn ghost" style="display:flex;align-items:center;justify-content:center;text-decoration:none" href="guide.html">사용 안내 보기</a></div>' +
       '<p class="small muted" style="text-align:center">가나소프트 영업 앱 v' + esc(CFG.version) + '</p></div>';
   }
   function bindSettings() {

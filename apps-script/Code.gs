@@ -1,5 +1,5 @@
 // 가나소프트 영업팀 API — 시트에 붙은 웹 앱. 앱과 이 PC의 에이전트는 이 웹 앱만 부른다.
-const API_VERSION = '0.5.0';
+const API_VERSION = '0.6.0';
 const TZ = 'Asia/Seoul';
 
 function doGet() {
@@ -183,6 +183,16 @@ const ACTIONS = {
   update: { roles: ['agent'], run: function (req) {
     checkAgentWrite_(req, req.tab);
     return updateRow_(req.tab, req.id, req.patch, req.agent, auditOpts_(req, req.agent !== 'migration' && NO_CLEAR_TABS.indexOf(req.tab) >= 0));
+  } },
+
+  // 접근 키를 새로 만든다(관리자용). 이전 키는 즉시 막힌다. 새 키는 응답으로 한 번만 돌려주고 감사로그에는 남기지 않는다.
+  'admin.rotateKey': { roles: ['agent'], run: function (req) {
+    if (req.agent !== 'migration') fail_('FORBIDDEN', 'admin.rotateKey 는 migration 전용');
+    if (['team', 'agent'].indexOf(req.which) < 0) fail_('BAD_VALUE', 'which 는 team 또는 agent');
+    const key = (req.which === 'team' ? 'gt_' : 'ga_') + Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '').slice(0, 8);
+    setSetting_(req.which === 'team' ? '팀키' : '에이전트키', key, '');
+    audit_('migration', 'rotateKey', '설정', req.which === 'team' ? '팀키' : '에이전트키', '키를 새로 만듦(값은 기록하지 않음)');
+    return { which: req.which, key: key };
   } },
 
   // 기존 시트에 새 탭 · 열을 더한다(이미 있으면 건너뜀)
