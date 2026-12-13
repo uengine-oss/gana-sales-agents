@@ -39,6 +39,14 @@ const footnote = raw['고객현황'].map((r) => String(val(r.cells[0]))).find((s
 // ── 고객 / 담당자 ──
 const custId = {};
 custRaw.forEach((r) => { custId[r['고객사명']] = 'CU' + pad(+r['No']); });
+const newCust = [];
+(decisions.newCustomers || []).forEach((n, i) => {
+  const id = 'CU' + pad(custRaw.length + i + 1);
+  const owners = [...new Set(oppRaw.filter((o) => o['고객(예정 포함)'] === n.name).map((o) => o['담당']))];
+  if (owners.length !== 1) issue('연결', '영업기회', '', '담당', `${n.name}: ${owners.join(', ')}`, '', '신규 고객의 영업기회 담당자가 한 명이 아님');
+  custId[n.name] = id;
+  newCust.push({ '고객ID': id, '고객사명': n.name, '업종': n.industry, '지역': n.region, '담당영업': owners[0] || '', '최초구축일': '', '사용자수': '', '비고': '영업기회에서 등록한 예정 고객', '상태': '예정' });
+});
 const idOf = (name) => custId[name] || '';
 
 // ── 계약 (날짜 쌍 대조) ──
@@ -124,6 +132,7 @@ const maints = mtRaw.map((r, i) => {
     }
   }
   let status = statusMap[r['유지보수 상태']];
+  if (!status && decisions.statusFix?.[id]) status = decisions.statusFix[id];
   if (!status) {
     const hasBill = (billIndex[`${r['고객사']}|${prodKey(r['제품'])}`] || []).length > 0;
     issue('상태', '유지보수', r._row, '유지보수 상태', r['유지보수 상태'], r['유지보수 상태'] === 'Y' ? '유상' : '미계약',
@@ -189,7 +198,7 @@ const opps = oppRaw.map((r, i) => {
   if (!idOf(r['고객(예정 포함)'])) issue('신규고객', '영업기회', r._row, '고객(예정 포함)', r['고객(예정 포함)'], '', '고객현황에 없는 고객(신규 고객 후보). 고객ID 비워 둠', { info: false });
   return { _row: r._row, '기회ID': id, '사업명': r['사업명'], '고객ID': idOf(r['고객(예정 포함)']), '고객명': r['고객(예정 포함)'], '제품': r['제품'],
     '예상금액': amt, '단계': r['단계'], '확률': rate && !rate.error ? rate : '', '예상계약월': ym ? `${ym[1]}-${ym[2]}` : '', '담당영업': r['담당'],
-    '다음할일': r['다음 할 일'], '기한': dueIso, '메모': [r['메모'], note].filter(Boolean).join(' · ') };
+    '다음할일': r['다음 할 일'], '기한': dueIso, '메모': [r['메모'], note, decisions.oppMemo?.[id]].filter(Boolean).join(' · ') };
 });
 // PoC 금액 점검, V11 가격 미정 표기
 opps.filter((o) => /PoC/.test(o['사업명']) && o['제품'] === '가나 AI 문서검색' && o['예상금액'] !== 8000000).forEach((o) =>
@@ -232,7 +241,7 @@ for (const [id, c] of Object.entries(custInfo)) {
 // ── 저장 ──
 const strip = (rows) => rows.map(({ _row, _cust, _rawStatus, ...rest }) => rest);
 fs.mkdirSync('data/clean', { recursive: true });
-const out = { '고객': customers, '담당자': contacts, '계약': contracts, '유지보수': maints, '청구': bills, '영업기회': opps, 'CS이력': cs, '제품가격': prices };
+const out = { '고객': customers.concat(newCust), '담당자': contacts, '계약': contracts, '유지보수': maints, '청구': bills, '영업기회': opps, 'CS이력': cs, '제품가격': prices };
 for (const [tab, rows] of Object.entries(out)) fs.writeFileSync(`data/clean/${tab}.json`, JSON.stringify(strip(rows), null, 1));
 fs.writeFileSync('data/issues.json', JSON.stringify(issues, null, 1));
 fs.writeFileSync('data/twodigit.json', JSON.stringify(twoDigit, null, 1));

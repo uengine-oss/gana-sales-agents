@@ -19,7 +19,11 @@ const rows = []; // [항목, 원본, 시트]
 const add = (item, a, b, note = '') => rows.push([item, a, b, a === b ? '일치' : note || '불일치']);
 
 const cust = body('고객현황', 'No').filter((r) => /^\d+$/.test(String(v(r.cells[0]))));
-add('고객 건수', cust.length, sheet['고객'].length);
+const dec = JSON.parse(fs.readFileSync('data/decisions.json', 'utf8'));
+const newN = (dec.newCustomers || []).length;
+add('고객 건수 (원본 + 예정 고객 등록)', cust.length + newN, sheet['고객'].length);
+add('  └ 고객현황 원본 고객', cust.length, sheet['고객'].filter((r) => r['상태'] !== '예정').length);
+add('  └ 예정 고객(영업기회에서 등록)', newN, sheet['고객'].filter((r) => r['상태'] === '예정').length);
 add('고객 사용자수 합', sum(cust.map((r) => { const x = parseUsers(v(r.cells[9])); return typeof x === 'number' ? x : 0; })), S('고객', '사용자수'));
 add('담당자 건수', cust.length, sheet['담당자'].length);
 add('고객 최초구축일 입력 건수', cust.filter((r) => v(r.cells[8]) !== '').length, nonEmpty('고객', '최초구축일'));
@@ -36,7 +40,9 @@ add('유지보수 건수', mt.length, sheet['유지보수'].length);
 add('연 유지보수료 합(원)', sum(mt.map((r) => won(r.cells[4]))), S('유지보수', '연유지보수료'));
 add('연 유지보수료 입력 건수', mt.filter((r) => v(r.cells[4]) !== '').length, nonEmpty('유지보수', '연유지보수료'));
 add('무상 종료일 입력 건수', mt.filter((r) => v(r.cells[2]) !== '').length, nonEmpty('유지보수', '무상종료일'));
-add('상태 확정 건수(Y/N 5건 제외)', mt.filter((r) => !['Y', 'N'].includes(v(r.cells[3]))).length, nonEmpty('유지보수', '상태'), '확인 필요 5건은 비워 둠');
+add('유지보수 상태 입력 건수(Y/N 5건 확정 포함)', mt.length, nonEmpty('유지보수', '상태'));
+add('  └ 유상', mt.filter((r) => ['유상 계약', 'Y'].includes(v(r.cells[3]))).length, sheet['유지보수'].filter((r) => r['상태'] === '유상').length);
+add('  └ 미계약', mt.filter((r) => ['미계약', 'N'].includes(v(r.cells[3]))).length, sheet['유지보수'].filter((r) => r['상태'] === '미계약').length);
 
 const bl = body('2026 계산서', '고객사').filter((r) => v(r.cells[0]) && !String(v(r.cells[0])).startsWith('※'));
 const cells = []; bl.forEach((r) => { for (let m = 0; m < 12; m++) { const s = v(r.cells[4 + m]); if (s) cells.push({ s, amt: won(r.cells[3]) }); } });
@@ -51,6 +57,7 @@ const op = body('영업기회', '사업명');
 const rawAmt = sum(op.map((r) => won(r.cells[3])));
 add('영업기회 건수', op.length, sheet['영업기회'].length);
 add('예상금액 합(원)', rawAmt, S('영업기회', '예상금액'), `원본−시트 = ${fmt(rawAmt - S('영업기회', '예상금액'))} (가온전자 PoC 정정 72,000,000)`);
+add('영업기회 고객ID 연결 건수', op.length, sheet['영업기회'].filter((r) => r['고객ID'] !== '').length);
 const wRaw = sum(op.map((r) => { const p = parseRate(v(r.cells[5])); return won(r.cells[3]) * (typeof p === 'number' ? p : 0); }));
 const wSheet = sum(sheet['영업기회'].map((r) => (r['예상금액'] || 0) * (r['확률'] || 0)));
 add('확률 가중 예상금액(원)', Math.round(wRaw), Math.round(wSheet), `원본−시트 = ${fmt(Math.round(wRaw - wSheet))} (정정 72,000,000 × 확률 95% = 68,400,000)`);
