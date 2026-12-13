@@ -8,6 +8,10 @@
 
 이 저장소는 공개입니다. 고객 데이터와 접근 키는 올리지 않습니다.
 
+## 다른 회사에 되풀이하기
+- 스킬 `.claude/skills/sales-agents-setup/` — 엑셀 → 장부 → 웹 앱 → 에이전트 → 앱 → 워커를 세우는 순서, 사람이 눌러야 하는 곳, 단계별 확인, 겪은 문제 모음. 이 저장소에서 Claude Code를 열면 자동으로 보이고, 다른 곳에서 쓰려면 폴더째 `~/.claude/skills/` 로 복사한다.
+- 엑셀 프로파일러: `node .claude/skills/sales-agents-setup/scripts/profile-xlsx.mjs <파일.xlsx>`
+
 ## 운영 안내
 - 영업 대표 · 관리자용 안내: [`운영안내.md`](운영안내.md) (앱에는 `guide.html` 로 게시, 설정 → 사용 안내). 수정 후 `pandoc 운영안내.md -s -o docs/guide.html --toc --toc-depth=2 --css guide.css --metadata title="가나소프트 영업 앱 운영 안내" -V lang=ko` 로 다시 만든다.
 - 운영 명령: `node agents/admin.mjs` (status · logs · costs · restart-worker · add-user · rotate-key · selftest)
