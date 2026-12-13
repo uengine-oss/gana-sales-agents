@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const target = path.resolve(process.argv[2] || '');
 if (!process.argv[2]) { console.error('사용법: node agents/install-workspace.mjs <대상 폴더>'); process.exit(1); }
@@ -15,4 +16,7 @@ const { TABS, AGENT_WRITE } = vm.runInNewContext(src + '\n;({ TABS, AGENT_WRITE 
 fs.writeFileSync(path.join(target, 'tools/schema.json'), JSON.stringify({ TABS, AGENT_WRITE }, null, 1));
 const local = JSON.parse(fs.readFileSync(path.join(root, 'local.config.json'), 'utf8'));
 fs.writeFileSync(path.join(target, '.sheet-config.json'), JSON.stringify({ apiUrl: local.apiUrl, agentKey: local.agentKey }, null, 2), { mode: 0o600 });
+if (fs.existsSync(path.join(target, 'package.json'))) {
+  execFileSync('npm', ['install', '--omit=dev', '--no-audit', '--no-fund', '--silent'], { cwd: target, stdio: 'inherit' });
+}
 console.log('설치 완료:', target);

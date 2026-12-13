@@ -1,0 +1,9 @@
+{
+  "name": "gana-sales-workspace",
+  "private": true,
+  "type": "module",
+  "description": "가나소프트 영업팀 에이전트 작업 폴더",
+  "dependencies": {
+    "docx": "9.16.2"
+  }
+}

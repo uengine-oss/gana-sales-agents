@@ -1,5 +1,5 @@
 // 가나소프트 영업팀 API — 시트에 붙은 웹 앱. 앱과 이 PC의 에이전트는 이 웹 앱만 부른다.
-const API_VERSION = '0.2.0';
+const API_VERSION = '0.3.0';
 const TZ = 'Asia/Seoul';
 
 function doGet() {
@@ -159,13 +159,23 @@ const ACTIONS = {
     const title = String(req.title || '').trim();
     if (!title) fail_('BAD_VALUE', 'title 필요');
     const content = String(req.content || '');
-    const fileName = (req.fileName || title).replace(/[\\/:*?"<>|]/g, '_') + '.md';
-    const file = DriveApp.getFolderById(folderId).createFile(fileName, content, 'text/markdown');
+    const base = (req.fileName || title).replace(/[\\/:*?"<>|]/g, '_');
+    let file;
+    if (req.fileBase64) {
+      // 워드 등 바이너리 파일. content 는 앱 미리보기용 본문 텍스트
+      const b64 = String(req.fileBase64);
+      if (b64.length > 20 * 1024 * 1024) fail_('TOO_BIG', '파일이 너무 큼(20MB 초과)');
+      const ext = String(req.fileExt || 'bin').replace(/[^a-z0-9]/gi, '');
+      const mime = req.mimeType || 'application/octet-stream';
+      file = DriveApp.getFolderById(folderId).createFile(Utilities.newBlob(Utilities.base64Decode(b64), mime, base + '.' + ext));
+    } else {
+      file = DriveApp.getFolderById(folderId).createFile(base + '.md', content, 'text/markdown');
+    }
     const ids = appendRows_('산출물', [{
       '유형': req.type || '', '고객ID': req.customerId || '', '제목': title, '담당영업': req.owner || '',
       '상태': req.status || '초안', '드라이브링크': file.getUrl(), '요약': req.summary || '',
-      '내용': content, '작성에이전트': req.agent
-    }], req.agent);
+      '내용': content, '작성에이전트': req.agent, '검토메모': req.reviewMemo || ''
+    }], req.agent, { reason: '문서 저장: ' + title });
     return { id: ids[0], url: file.getUrl() };
   } }
 };

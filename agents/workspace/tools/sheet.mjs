@@ -3,7 +3,7 @@
 // 숫자(합계 · 건수 · 날짜 범위 · 산술)는 모두 이 도구가 코드로 계산한다.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const schema = JSON.parse(fs.readFileSync(path.join(here, 'schema.json'), 'utf8'));
@@ -209,7 +209,9 @@ if (cmd === 'query') {
   function who2() { return { reason: '청구규칙에 따른 예정 회차 생성' + (flag('maint') ? ` (${flag('maint')})` : ''), ...(typeof flag('by') === 'string' ? { by: flag('by') } : {}) }; }
   const total = planned.reduce((s, r) => s + r['금액'], 0);
   out({ ok: true, mode: apply ? 'applied' : 'preview', today, through, plannedRows: planned.length, createdRows: created, plannedAmountTotal: total, byMonth, contractsWithNewRows: Object.keys(byMaint).length, ...(flag('detail') || Object.keys(byMaint).length <= 5 ? { contracts: Object.values(byMaint).map((x) => ({ ...x, months: x.months.length > 4 ? `${x.months[0]} ~ ${x.months[x.months.length - 1]} (${x.months.length}회)` : x.months.join(',') })) } : { contractsNote: '계약별 목록은 --detail 로 본다' }), skipped, gaps, stale });
-} else if (cmd === 'append' || cmd === 'update' || cmd === 'doc-save') {
+} else if (cmd === 'doc-spec') {
+  console.log(fs.readFileSync(path.join(here, '..', '.claude', 'skills', 'gana-docx', 'SKILL.md'), 'utf8'));
+} else if (cmd === 'append' || cmd === 'update' || cmd === 'doc-save' || cmd === 'doc-docx') {
   const agent = flag('as');
   if (!agent || agent === true) die('--as <에이전트 이름> 필요(영업현황 | 계약수금 | 제안서 | 응대 | 오케스트레이터)');
   const who = () => ({ ...(typeof flag('by') === 'string' ? { by: flag('by') } : {}), ...(typeof flag('reason') === 'string' ? { reason: flag('reason') } : {}) });
@@ -221,12 +223,37 @@ if (cmd === 'query') {
   } else if (cmd === 'update') {
     const [tab, id] = [pos[1], pos[2]]; if (!tab || !id) die('사용법: update <탭> <ID> --as 이름 --json \'{열:값}\'');
     out({ ok: true, ...(await api({ action: 'update', agent, tab, id, patch: data, ...who() })) });
+  } else if (cmd === 'doc-docx') {
+    // 명세(JSON) → 회사 양식 워드 파일 + 앱 미리보기 + 검토 메모. 고객용 본문에 내부 표현이 있으면 만들지 않는다.
+    let raw = '';
+    if (flag('spec')) raw = fs.readFileSync(String(flag('spec')), 'utf8'); else if (flag('spec-stdin')) raw = fs.readFileSync(0, 'utf8');
+    if (!raw.trim()) die('doc-docx: 명세가 비어 있음(--spec-stdin 또는 --spec 경로). 형식은 `node tools/sheet.mjs doc-spec`');
+    let spec; try { spec = JSON.parse(raw); } catch (e) { die('명세가 올바른 JSON이 아님: ' + e.message); }
+    const { buildDocument } = await import(pathToFileURL(path.join(here, '..', '.claude', 'skills', 'gana-docx', 'build.mjs')).href);
+    let built;
+    try { built = await buildDocument(spec, { outDir: path.join(here, '..', 'out') }); } catch (e) { die(e.message); }
+    let customerId = spec.customerId || '';
+    if (!customerId) { const hit = (await api({ action: 'list', tab: '고객', limit: 2000 })).filter((c) => c['고객사명'] === spec.customer); if (hit.length === 1) customerId = hit[0]['고객ID']; }
+    let title = spec.title.includes(spec.customer) ? spec.title : `${spec.customer} ${spec.title}`;
+    // 같은 고객 · 같은 제목의 문서가 이미 있으면 v2, v3 … 로 구분한다
+    const sameTitle = (await api({ action: 'list', tab: '산출물', limit: 2000 })).filter((r) => r['제목'] === title || String(r['제목']).startsWith(title + ' v'));
+    if (sameTitle.length) title = `${title} v${sameTitle.length + 1}`;
+    const bytes = fs.readFileSync(built.docxPath);
+    const saved = await api({ action: 'doc.save', agent, title, fileName: title, type: spec.type, customerId, owner: spec.owner, summary: spec.summary, status: '초안',
+      content: built.previewMd, reviewMemo: built.reviewText, fileBase64: bytes.toString('base64'), fileExt: 'docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', ...who() });
+    out({ ok: true, ...saved, title, pages: built.totalPages, tocPages: built.tocPages, quoteTotals: built.quoteTotals, warnings: built.warnings, localFile: built.docxPath, reviewMemo: built.reviewText });
   } else {
     let content = '';
     if (flag('content-file')) content = fs.readFileSync(String(flag('content-file')), 'utf8');
     else if (flag('content-stdin')) content = fs.readFileSync(0, 'utf8');
     if (!content.trim()) die('doc-save: 본문이 비어 있음(--content-file 또는 --content-stdin)');
-    out({ ok: true, ...(await api({ action: 'doc.save', agent, title: data.title, type: data.type, customerId: data.customerId, owner: data.owner, summary: data.summary, status: data.status, content })) });
+    // 고객에게 나가는 글(답변 메일 · 견적 · 제안서)은 내부 번호 · 작업 메모를 본문에 넣지 않는다. 근거는 reviewMemo 로 분리한다.
+    if (['답변메일', '견적', '견적서', '제안서', '보고서'].includes(data.type)) {
+      const bad = [[/\b(CU|CT|CO|MT|BL|OP|AC|CS|PR|DC|TK|AL|CH|RL)\d{3,}\b/, '내부 번호'], [/#\d{4,}/, '내부 번호'], [/sheet\.mjs|\bcalc\b|\bagg\b|billing-plan|doc-save|\.mjs/i, '도구 · 명령어'], [/시트|도구|에이전트|제품가격|청구규칙|감사로그/, '내부 시스템 용어'], [/확인 ?필요|검토 ?필요|가정|추정치|초안|TODO|내부용/, '작업 메모']]
+        .map(([re, why]) => { const m = content.match(re); return m ? `"${m[0]}"(${why})` : null; }).filter(Boolean);
+      if (bad.length) die(`고객용 본문에 내부 표현이 있음: ${bad.join(', ')} — 본문에서 빼고 reviewMemo(검토 메모)로 옮기세요`);
+    }
+    out({ ok: true, ...(await api({ action: 'doc.save', agent, title: data.title, type: data.type, customerId: data.customerId, owner: data.owner, summary: data.summary, status: data.status, content, reviewMemo: data.reviewMemo, ...who() })) });
   }
 } else {
   console.log(`사용법: node tools/sheet.mjs <명령>
@@ -240,7 +267,9 @@ if (cmd === 'query') {
   update <탭> <ID> --as 이름 [--by 요청자 --reason "요청 원문"] --json '{열:값}'   (삭제 · 값 비우기는 불가, 감사로그에 이전→이후가 남음)
   paid-start <유지보수ID>       유상 시작월 제안(무상 종료 전이면 종료 다음 달, 아니면 오늘 달)
   billing-plan [--maint ID] [--through YYYY-MM] [--detail] [--apply --as 이름]   청구규칙 탭대로 앞으로의 회차를 '예정'으로 생성(미리보기가 기본)
-  doc-save --as 이름 --json '{"title","type","customerId","owner","summary","status"}' --content-stdin|--content-file 경로
+  doc-save --as 이름 --json '{"title","type","customerId","owner","summary","status","reviewMemo"}' --content-stdin|--content-file 경로   (메일 · 확인 목록 등 글 문서)
+  doc-docx --as 이름 --spec-stdin|--spec 경로   회사 양식 워드 문서(제안서 · 견적서 · 보고서). 명세 형식은 doc-spec
+  doc-spec                      워드 문서 명세 형식과 작성 규칙
 필터: --where 열=값(a|b 는 또는) --not 열=값 --between 열=시작..끝 --gte --lte --contains 열=텍스트 --empty 열 --nonempty 열 --customer 이름`);
   process.exit(cmd ? 1 : 0);
 }
