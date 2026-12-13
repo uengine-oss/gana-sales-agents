@@ -1,5 +1,5 @@
 // 가나소프트 영업팀 API — 시트에 붙은 웹 앱. 앱과 이 PC의 에이전트는 이 웹 앱만 부른다.
-const API_VERSION = '0.3.0';
+const API_VERSION = '0.4.0';
 const TZ = 'Asia/Seoul';
 
 function doGet() {
@@ -78,6 +78,15 @@ const ACTIONS = {
   list: { roles: ['team', 'agent'], run: function (req, role) {
     checkRead_(req.tab, role);
     return listRows_(req.tab, req.where, req.limit, req.order);
+  } },
+
+  // 여러 탭을 한 번에 읽는다(휴대폰 앱이 호출 횟수를 줄이기 위함). 팀 키는 감사로그를 읽을 수 없다.
+  'list.multi': { roles: ['team', 'agent'], run: function (req, role) {
+    const tabs = Array.isArray(req.tabs) ? req.tabs : [];
+    if (!tabs.length || tabs.length > 14) fail_('BAD_VALUE', 'tabs 는 1~14개');
+    const out = {};
+    tabs.forEach(function (t) { checkRead_(t, role); out[t] = listRows_(t, null, 2000); });
+    return { serverTime: now_(), tabs: out };
   } },
 
   // ── 앱(팀 키) ──
