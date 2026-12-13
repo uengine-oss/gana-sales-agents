@@ -1,0 +1,160 @@
+// 가나소프트 영업팀 API — 시트에 붙은 웹 앱. 앱과 이 PC의 에이전트는 이 웹 앱만 부른다.
+const API_VERSION = '0.1.0';
+const TZ = 'Asia/Seoul';
+
+function doGet() {
+  return json_({ ok: true, service: 'gana-sales-api', version: API_VERSION, initialized: isInitialized_() });
+}
+
+function doPost(e) {
+  let out;
+  try {
+    const req = JSON.parse(e.postData.contents);
+    out = route_(req);
+  } catch (err) {
+    out = { ok: false, code: err.code || 'ERROR', error: String(err.message || err) };
+  }
+  return json_(out);
+}
+
+function json_(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function isInitialized_() {
+  return !!getSetting_('에이전트키');
+}
+
+function safeEq_(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function authenticate_(key) {
+  const agentKey = getSetting_('에이전트키'), teamKey = getSetting_('팀키');
+  if (!agentKey) fail_('NOT_INITIALIZED', '초기화되지 않음');
+  key = String(key || '');
+  if (safeEq_(key, agentKey)) return 'agent';
+  if (safeEq_(key, teamKey)) return 'team';
+  Utilities.sleep(1500); // 무차별 대입 지연
+  fail_('BAD_KEY', '접근 키가 올바르지 않음');
+}
+
+function route_(req) {
+  if (req.action === 'bootstrap') return { ok: true, data: bootstrap_() };
+  const role = authenticate_(req.key);
+  const a = ACTIONS[req.action];
+  if (!a) fail_('UNKNOWN_ACTION', '알 수 없는 동작: ' + req.action);
+  if (a.roles.indexOf(role) < 0) fail_('FORBIDDEN', req.action + ' 동작은 ' + role + ' 키로 할 수 없음');
+  return { ok: true, data: a.run(req, role) };
+}
+
+function checkUser_(name) {
+  const ok = readTab_('사용자').some(function (u) { return u['이름'] === name; });
+  if (!ok) fail_('BAD_USER', '등록되지 않은 사용자: ' + name);
+  return name;
+}
+
+function checkAgentWrite_(req, tab) {
+  const allowed = AGENT_WRITE[req.agent];
+  if (!allowed) fail_('BAD_AGENT', '알 수 없는 에이전트: ' + req.agent);
+  if (allowed.indexOf(tab) < 0) fail_('FORBIDDEN', req.agent + ' 에이전트는 ' + tab + ' 탭에 쓸 수 없음');
+}
+
+function checkRead_(tab, role) {
+  tabDef_(tab);
+  if (role === 'team' && TEAM_HIDDEN.indexOf(tab) >= 0) fail_('FORBIDDEN', tab + ' 탭은 읽을 수 없음');
+}
+
+const ACTIONS = {
+  ping: { roles: ['team', 'agent'], run: function (req, role) { return { role: role, version: API_VERSION, serverTime: now_() }; } },
+
+  list: { roles: ['team', 'agent'], run: function (req, role) {
+    checkRead_(req.tab, role);
+    return listRows_(req.tab, req.where, req.limit, req.order);
+  } },
+
+  // ── 앱(팀 키) ──
+  'chat.send': { roles: ['team'], run: function (req) {
+    const user = checkUser_(req.user);
+    const text = String(req.text || '').trim();
+    if (!text) fail_('BAD_VALUE', '내용이 비어 있음');
+    const ids = appendRows_('대화', [{ '스레드ID': req.thread || '', '사용자': user, '역할': '사용자', '내용': text, '상태': '접수' }], '팀:' + user);
+    return { id: ids[0] };
+  } },
+
+  'doc.review': { roles: ['team'], run: function (req) {
+    const user = checkUser_(req.user);
+    if (['승인', '반려'].indexOf(req.decision) < 0) fail_('BAD_VALUE', 'decision 은 승인 또는 반려');
+    const cur = listRows_('산출물', { '산출물ID': req.id })[0];
+    if (!cur) fail_('NOT_FOUND', '산출물: ' + req.id);
+    if (cur['상태'] !== '승인대기') fail_('BAD_STATE', '승인대기 상태가 아님 (현재: ' + cur['상태'] + ')');
+    return updateRow_('산출물', req.id, { '상태': req.decision, '승인자': user, '승인일시': now_(), '검토의견': req.comment || '' }, '팀:' + user);
+  } },
+
+  'alert.read': { roles: ['team'], run: function (req) {
+    const user = checkUser_(req.user);
+    return updateRow_('알림', req.id, { '읽음': 'Y' }, '팀:' + user);
+  } },
+
+  // ── PC 에이전트(에이전트 키) ──
+  // 새 대화·작업을 원자적으로 가져가고 처리중으로 바꾼다. 오래 멈춘 건은 오류 처리해 알려 준다.
+  poll: { roles: ['agent'], run: function (req) {
+    return withLock_(function () {
+      const who = req.agent || 'dispatcher', t = now_();
+      const staleMs = 15 * 60 * 1000;
+      const old = function (s) { return !s || (Date.now() - new Date(String(s).replace(' ', 'T') + '+09:00').getTime()) > staleMs; };
+      const failed = [];
+      readTab_('대화').filter(function (r) { return r['상태'] === '처리중' && old(r['처리시작']); }).forEach(function (r) {
+        updateRowRaw_('대화', r['대화ID'], { '상태': '오류' }, who);
+        failed.push({ tab: '대화', id: r['대화ID'], thread: r['스레드ID'], user: r['사용자'] });
+      });
+      readTab_('작업').filter(function (r) { return r['상태'] === '진행' && old(r['시작일시']); }).forEach(function (r) {
+        updateRowRaw_('작업', r['작업ID'], { '상태': '오류', '결과': '처리 시간 초과', '완료일시': t }, who);
+        failed.push({ tab: '작업', id: r['작업ID'] });
+      });
+      const chats = readTab_('대화').filter(function (r) { return r['역할'] === '사용자' && r['상태'] === '접수'; }).slice(0, 5);
+      chats.forEach(function (r) { updateRowRaw_('대화', r['대화ID'], { '상태': '처리중', '처리자': who, '처리시작': t }, who); });
+      const tasks = readTab_('작업').filter(function (r) { return r['상태'] === '대기'; }).slice(0, 5);
+      tasks.forEach(function (r) { updateRowRaw_('작업', r['작업ID'], { '상태': '진행', '시작일시': t }, who); });
+      return { chats: chats, tasks: tasks, failed: failed };
+    });
+  } },
+
+  append: { roles: ['agent'], run: function (req) {
+    checkAgentWrite_(req, req.tab);
+    const rows = req.rows || (req.row ? [req.row] : []);
+    return { ids: appendRows_(req.tab, rows, req.agent) };
+  } },
+
+  update: { roles: ['agent'], run: function (req) {
+    checkAgentWrite_(req, req.tab);
+    return updateRow_(req.tab, req.id, req.patch, req.agent);
+  } },
+
+  replaceAll: { roles: ['agent'], run: function (req) {
+    if (req.agent !== 'migration') fail_('FORBIDDEN', 'replaceAll 은 migration 전용');
+    checkAgentWrite_(req, req.tab);
+    return { count: replaceAll_(req.tab, req.rows || [], req.agent) };
+  } },
+
+  // 문서를 드라이브 폴더에 파일로 저장하고 산출물 행을 만든다. 앱은 시트의 내용 열로 바로 보여 준다.
+  'doc.save': { roles: ['agent'], run: function (req) {
+    checkAgentWrite_(req, '산출물');
+    const folderId = getSetting_('드라이브폴더ID');
+    if (!folderId) fail_('NOT_INITIALIZED', '드라이브 폴더가 설정되지 않음');
+    const title = String(req.title || '').trim();
+    if (!title) fail_('BAD_VALUE', 'title 필요');
+    const content = String(req.content || '');
+    const fileName = (req.fileName || title).replace(/[\\/:*?"<>|]/g, '_') + '.md';
+    const file = DriveApp.getFolderById(folderId).createFile(fileName, content, 'text/markdown');
+    const ids = appendRows_('산출물', [{
+      '유형': req.type || '', '고객ID': req.customerId || '', '제목': title, '담당영업': req.owner || '',
+      '상태': req.status || '초안', '드라이브링크': file.getUrl(), '요약': req.summary || '',
+      '내용': content, '작성에이전트': req.agent
+    }], req.agent);
+    return { id: ids[0], url: file.getUrl() };
+  } }
+};

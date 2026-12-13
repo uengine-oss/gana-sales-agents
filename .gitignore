@@ -7,3 +7,4 @@ local.config.json
 .clasprc.json
 node_modules/
 .DS_Store
+apps-script/.clasp.json
